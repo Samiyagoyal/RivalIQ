@@ -426,14 +426,33 @@ function SummaryInsights({ insights }: { insights: Insight[] }) {
   if (insights.length === 0) return <p className="p-8 text-sm text-zinc-600 text-center">No insights yet.</p>;
   return (
     <div className="divide-y divide-white/[0.04]">
-      {insights.map(ins => (
+      {insights.map(ins => {
+        const evidence = (ins.evidence && ins.evidence.length > 0)
+          ? ins.evidence
+          : (ins.quote ? [{ quote: ins.quote, url: ins.source_url }] : []);
+        return (
         <div key={ins.id} className="px-4 py-3.5 hover:bg-white/[0.02] transition-colors">
           <p className="text-sm text-zinc-300">{ins.text}</p>
-          {ins.quote && (
-            <blockquote className="mt-2 pl-3 border-l-2 border-brand-500/30 text-xs text-zinc-500 italic">
-              "{ins.quote}"
-            </blockquote>
-          )}
+          {evidence.map((ev, ei) => (
+            <div key={ei} className="mt-2">
+              {ev.quote && (
+                <blockquote className="pl-3 border-l-2 border-brand-500/30 text-xs text-zinc-500 italic">
+                  "{ev.quote}"
+                </blockquote>
+              )}
+              {(ev.url || ins.source_url) && (ev.url || ins.source_url) !== 'internet_research' && (
+                <a
+                  href={ev.url || ins.source_url || '#'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-1 inline-flex items-center gap-1 text-[10px] text-brand-400/70 hover:text-brand-400 truncate max-w-full"
+                >
+                  <ExternalLink className="w-3 h-3 flex-shrink-0" />
+                  <span className="truncate">{ev.url || ins.source_url}</span>
+                </a>
+              )}
+            </div>
+          ))}
           <div className="flex items-center gap-3 mt-2 flex-wrap">
             <SentimentBadge sentiment={ins.sentiment} score={ins.sentiment_score} />
             {ins.persona && (
@@ -444,14 +463,10 @@ function SummaryInsights({ insights }: { insights: Insight[] }) {
             <span className="text-[10px] text-zinc-600 font-mono">
               {Math.round(ins.confidence * 100)}% conf.
             </span>
-            {ins.source_url && ins.source_url !== 'internet_research' && (
-              <a href={ins.source_url} target="_blank" rel="noopener" className="text-[10px] text-brand-400/60 hover:text-brand-400 flex items-center gap-1">
-                <ExternalLink className="w-3 h-3" /> Source
-              </a>
-            )}
           </div>
         </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

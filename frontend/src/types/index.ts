@@ -31,6 +31,12 @@ export interface Source {
 }
 
 // ── Insights ────────────────────────────────────────────────
+export interface EvidenceItem {
+  chunk_id?: string | null;
+  url?: string | null;
+  quote?: string | null;
+}
+
 export interface Insight {
   id: number;
   source_id: number;
@@ -43,6 +49,7 @@ export interface Insight {
   confidence: number;
   source_url: string | null;
   source_date: string | null;
+  evidence?: EvidenceItem[];
   created_at: string;
 }
 
@@ -169,4 +176,38 @@ export interface IngestResponse {
   insights_extracted: number;
   themes_generated: number;
   message: string;
+  pipeline_run_id?: number | null;
+  mode?: string | null;
+  tool_calls?: number | null;
+}
+
+// ── Pipeline runs ───────────────────────────────────────────
+export interface PipelineRun {
+  id: number;
+  competitor_id: number | null;
+  run_type: string;
+  mode: string;
+  status: string;
+  fixture_id: string | null;
+  trace_id: string | null;
+  export_path: string | null;
+  sources_created: number;
+  insights_extracted: number;
+  themes_generated: number;
+  message: string | null;
+  tool_calls: unknown[] | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface SeedFixtureResponse {
+  status: string;
+  fixture_id: string;
+  competitor_id: number;
+  competitor_name: string;
+  sources_created: number;
+  insights_extracted: number;
+  themes_generated: number;
+  message: string;
+  pipeline_run_id?: number | null;
 }

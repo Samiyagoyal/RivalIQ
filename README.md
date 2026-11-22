@@ -8,6 +8,7 @@ A full-stack competitive intelligence platform that transforms competitor resear
 Frontend (React + Vite + Tailwind)  ──▶  Backend (FastAPI + SQLite)
      localhost:5173                           localhost:8000
                                                   │
+                         Tool-calling agent (Claude tools) or scripted pipeline
                                     ┌─────────────┼─────────────┐
                                     ▼             ▼             ▼
                               Collector      Clusterer      Writer
@@ -15,16 +16,19 @@ Frontend (React + Vite + Tailwind)  ──▶  Backend (FastAPI + SQLite)
                                     │             │             │
                                     └─────────────┼─────────────┘
                                                   ▼
-                                             Evaluator
-                                          (quality scoring)
+                                    Evaluator + Langfuse traces
+                                    DeepEval offline suite
 ```
 
 | Layer | Tool (per PRD) | Implementation |
 |-------|---------------|----------------|
 | **UI / Dashboard** | Lovable | React + Vite + Tailwind CSS |
-| **Agent Orchestration** | Blaxel | FastAPI + async pipeline |
-| **LLM Provider** | Anthropic | Claude API (via `anthropic` SDK) |
-| **Output Monitoring** | White Circle | Evaluator agent (LLM-as-judge + thresholds) |
+| **Agent Orchestration** | Blaxel | FastAPI + Claude **tool-calling** agent (`USE_TOOL_AGENT`) |
+| **LLM Provider** | Anthropic | Claude API (via `anthropic` SDK / optional Blaxel) |
+| **Output Monitoring** | White Circle | Runtime LLM-as-judge + **DeepEval** offline + **Langfuse** traces |
+| **Proof / demos** | — | Golden fixtures + `PipelineRun` history (`USE_FIXTURES=1`) |
+
+See [docs/EVALS.md](docs/EVALS.md) and [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## Features
 
@@ -37,7 +41,10 @@ Frontend (React + Vite + Tailwind)  ──▶  Backend (FastAPI + SQLite)
 - **Quality Monitoring** — 5-rubric evaluation (relevance, evidence, hallucination, actionability, freshness)
 - **Snapshot Reports** — one-click SWOT analysis, positioning, recommended actions
 - **Human Review Queue** — flagged artifacts with low confidence for manual review
-- **Demo Mode** — works fully without an API key using realistic mock data
+- **Fixture Mode** — `USE_FIXTURES=1` replays golden runs (no scrape/LLM); seed from Monitoring or `scripts/seed_fixtures.py`
+- **Pipeline Runs** — every ingest/action saved for portfolio proof when credits run out
+- **Tool-calling agent** — Claude native tools for fetch / extract / cluster / write / evaluate
+- **DeepEval + Langfuse** — offline rubric tests and optional observability
 
 ## Quick Start
 
@@ -109,6 +116,9 @@ Visit **http://localhost:5173** in your browser.
 | POST | `/api/actions/:id/artifact/accept` | Accept/reject artifact |
 | GET/POST | `/api/reports` | Report generation |
 | GET | `/api/monitoring` | Quality monitoring summary |
+| GET | `/api/runs` | Pipeline run history (proof) |
+| POST | `/api/runs/seed` | Seed DB from golden fixture (no API credits) |
+| GET | `/api/runs/fixtures/list` | List available fixture bundles |
 
 Full interactive docs at **http://localhost:8000/docs** (Swagger UI).
 
