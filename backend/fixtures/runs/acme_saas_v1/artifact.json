@@ -1,0 +1,32 @@
+{
+  "artifact_type": "battlecard",
+  "theme_name": "Surprise pricing & packaging opacity",
+  "content": "# Battlecard: Acme Analytics — Pricing Opacity\n\n## Competitor claim\nAcme positions flexible packaging and land-and-expand value.\n\n## Our counter\nCustomers report **~40% renewal jumps with little notice** and opaque SKUs. Lead with transparent packaging, grandfathering, and a public calculator.\n\n## Evidence\n- G2: \"pricing jumped 40% at renewal with almost no notice\" (PM, mid-market)\n- Reddit /r/SaaS: $18k → $26k ARR overnight; \"new packaging\", no grandfathering\n- Win/loss: Contoso cited pricing opacity alongside SSO friction\n\n## Talk track\n\"Teams switching to us cite predictable renewals. We publish SKUs and lock year-one rates — no surprise packaging mid-contract.\"\n\n## Discovery questions\n1. What happened at your last Acme renewal?\n2. Do you have written grandfather terms?\n3. Who owns packaging decisions on their side — AE or finance?\n\n## Landmines to avoid\nDo not overclaim feature parity on cohorts; focus on commercial trust and export reliability.",
+  "citations": [
+    {
+      "source": "https://www.g2.com/products/acme-analytics/reviews",
+      "date": "2026-03",
+      "quote": "pricing jumped 40% at renewal with almost no notice"
+    },
+    {
+      "source": "https://old.reddit.com/r/SaaS/comments/acme_pricing",
+      "date": "2026-03",
+      "quote": "We went from $18k to $26k ARR overnight"
+    },
+    {
+      "source": "manual win/loss",
+      "date": "2026-03",
+      "quote": "pricing opacity and slow enterprise SSO"
+    }
+  ],
+  "evaluation": {
+    "relevance": 0.92,
+    "evidence_coverage": 0.88,
+    "hallucination_risk": 0.9,
+    "actionability": 0.85,
+    "freshness": 0.8,
+    "overall_score": 0.88,
+    "flagged": false,
+    "flag_reason": null
+  }
+}

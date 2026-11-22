@@ -1,0 +1,74 @@
+[
+  {
+    "text": "Customers report surprise 40% renewal price increases with little notice",
+    "sentiment": "negative",
+    "sentiment_score": -0.85,
+    "persona": "Finance / Procurement",
+    "quote": "pricing jumped 40% at renewal with almost no notice",
+    "confidence": 0.92,
+    "source_url": "https://www.g2.com/products/acme-analytics/reviews"
+  },
+  {
+    "text": "Support response times are slow (tickets idle for ~2 weeks)",
+    "sentiment": "negative",
+    "sentiment_score": -0.7,
+    "persona": "Product Manager",
+    "quote": "Support tickets for export bugs sat for 2 weeks",
+    "confidence": 0.88,
+    "source_url": "https://www.g2.com/products/acme-analytics/reviews"
+  },
+  {
+    "text": "Onboarding takes longer than sales promises (6 weeks vs 2 weeks)",
+    "sentiment": "negative",
+    "sentiment_score": -0.65,
+    "persona": "DevOps / Implementation",
+    "quote": "Onboarding took 6 weeks instead of the 2 weeks sales promised",
+    "confidence": 0.86,
+    "source_url": "https://www.g2.com/products/acme-analytics/reviews"
+  },
+  {
+    "text": "API documentation incomplete; undocumented error codes",
+    "sentiment": "negative",
+    "sentiment_score": -0.6,
+    "persona": "Engineer",
+    "quote": "Documentation for the API is incomplete",
+    "confidence": 0.84,
+    "source_url": "https://www.g2.com/products/acme-analytics/reviews"
+  },
+  {
+    "text": "Cohort analysis weaker than Amplitude; AI insights panel unreliable",
+    "sentiment": "negative",
+    "sentiment_score": -0.55,
+    "persona": "VP Marketing",
+    "quote": "cohort analysis is weaker. Their AI insights panel hallucinates metrics",
+    "confidence": 0.81,
+    "source_url": "https://www.g2.com/products/acme-analytics/reviews"
+  },
+  {
+    "text": "CSV exports truncate at 50k rows without warning",
+    "sentiment": "negative",
+    "sentiment_score": -0.75,
+    "persona": "Analyst",
+    "quote": "CSV exports truncate at 50k rows without warning",
+    "confidence": 0.9,
+    "source_url": "https://old.reddit.com/r/SaaS/comments/acme_pricing"
+  },
+  {
+    "text": "Enterprise SSO setup is painful; lost deals cite pricing opacity",
+    "sentiment": "negative",
+    "sentiment_score": -0.7,
+    "persona": "Enterprise Buyer",
+    "quote": "pricing opacity and slow enterprise SSO",
+    "confidence": 0.87,
+    "source_url": "manual"
+  },
+  {
+    "text": "Funnel reports and UI are generally praised; connector marketplace is a strength",
+    "sentiment": "positive",
+    "sentiment_score": 0.55,
+    "persona": "Product Manager",
+    "quote": "Clean UI, solid funnel reports, good Connector marketplace",
+    "confidence": 0.8,
+    "source_url": "https://www.g2.com/products/acme-analytics/reviews"
+  }
+]

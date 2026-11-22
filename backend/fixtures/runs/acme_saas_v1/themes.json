@@ -1,0 +1,46 @@
+[
+  {
+    "name": "Surprise pricing & packaging opacity",
+    "description": "Renewal shocks and opaque packaging damage trust with finance and enterprise buyers.",
+    "sentiment": "negative",
+    "severity_score": 0.91,
+    "frequency": 3,
+    "recency_days": 14,
+    "is_weakness": true,
+    "differentiation_move": "Lead with transparent SKUs, grandfather clauses, and public pricing calculators in sales collateral.",
+    "insight_indices": [0, 6]
+  },
+  {
+    "name": "Slow support & implementation",
+    "description": "Long ticket queues and onboarding that overruns sales promises.",
+    "sentiment": "negative",
+    "severity_score": 0.82,
+    "frequency": 2,
+    "recency_days": 21,
+    "is_weakness": true,
+    "differentiation_move": "Publish a 48-hour support SLA and a fixed 14-day onboarding playbook with success metrics.",
+    "insight_indices": [1, 2]
+  },
+  {
+    "name": "Data export & API reliability gaps",
+    "description": "Truncated exports and incomplete API docs frustrate technical buyers.",
+    "sentiment": "negative",
+    "severity_score": 0.78,
+    "frequency": 3,
+    "recency_days": 10,
+    "is_weakness": true,
+    "differentiation_move": "Guarantee full export fidelity and ship OpenAPI with examples; call out Acme truncation risk in battlecards.",
+    "insight_indices": [3, 5]
+  },
+  {
+    "name": "Weaker advanced analytics vs peers",
+    "description": "Cohorts and AI insights lag Amplitude; UI/funnels remain competitive.",
+    "sentiment": "mixed",
+    "severity_score": 0.55,
+    "frequency": 2,
+    "recency_days": 30,
+    "is_weakness": true,
+    "differentiation_move": "Position superior cohorting and trustworthy AI insights; concede UI polish where fair.",
+    "insight_indices": [4, 7]
+  }
+]
