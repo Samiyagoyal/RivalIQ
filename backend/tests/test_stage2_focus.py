@@ -90,6 +90,7 @@ def test_prioritize_insights_prefers_focus():
     )
     assert stats["applied"] is True
     assert stats["n_with_hit"] >= 2
+    assert stats["n_out"] == stats["n_in"]  # soft-rank: keep all insights
     assert "incident" in (out[0].get("text") or "").lower()
     assert all("focus_match_score" in i for i in out)
 
