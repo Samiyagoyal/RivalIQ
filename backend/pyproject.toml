@@ -17,7 +17,6 @@ dependencies = [
     "python-multipart>=0.0.6",
     "greenlet>=3.0.0",
     "pypdf>=4.0.0",
-    "blaxel>=0.2.40",
     "langfuse>=2.0.0",
     "google-genai>=1.0.0",
 ]

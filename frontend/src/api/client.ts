@@ -125,14 +125,13 @@ export const api = {
   health: () => request<{
     status: string;
     mode: string;
+    llm_provider?: string;
     integrations?: {
-      blaxel: boolean;
       anthropic: boolean;
-      whitecircle: boolean;
+      gemini?: boolean;
       langfuse?: boolean;
       fixtures?: boolean;
       tool_agent?: boolean;
-      lovable: boolean;
     };
   }>('/health'),
 };
