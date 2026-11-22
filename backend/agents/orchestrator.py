@@ -1,16 +1,19 @@
 """
 Orchestrator – coordinates the full agent pipeline.
-Uses Blaxel model gateway for LLM routing (if configured) or direct Anthropic.
-Pipeline: Collect → Cluster → (on action) Write → Evaluate (via White Circle or LLM-as-judge)
+Supports: live LLM, fixture replay (USE_FIXTURES), and tool-calling agent (USE_TOOL_AGENT).
+Pipeline: Collect → Cluster → (on action) Write → Evaluate
 """
 import json
 import logging
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
+import os
+
+from config import USE_FIXTURES, USE_TOOL_AGENT, FIXTURE_RUN_ID
 from models import (
     Competitor, Source, Insight, Theme, ThemeInsight,
     ActionItem, Artifact, EvaluationScore,
@@ -19,6 +22,14 @@ from agents.collector import CollectorAgent
 from agents.clusterer import ClustererAgent
 from agents.writer import WriterAgent
 from agents.evaluator import EvaluatorAgent
+from services.pipeline_runs import start_run, finish_run
+from evals_capture import get_eval_session, assign_insight_theme_ids
+from evals_capture.session import reset_eval_session
+
+
+def _rivaliq_replay_id() -> str:
+    """Read at call-time so scripts can set RIVALIQ_REPLAY after imports."""
+    return os.getenv("RIVALIQ_REPLAY", "").strip()
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +52,346 @@ class Orchestrator:
         self.clusterer = ClustererAgent()
         self.writer = WriterAgent()
         self.evaluator = EvaluatorAgent()
+        self._tool_agent = None
+
+    def _get_tool_agent(self):
+        if self._tool_agent is None:
+            from agents.tool_agent import ToolCallingAgent
+            self._tool_agent = ToolCallingAgent()
+        return self._tool_agent
+
+    async def _persist_insights_and_themes(
+        self,
+        db: AsyncSession,
+        competitor_id: int,
+        source_id: int,
+        raw_insights: List[Dict[str, Any]],
+        raw_themes: List[Dict[str, Any]],
+        primary_url: Optional[str] = None,
+    ) -> tuple:
+        insight_objects = []
+        for raw_ins in raw_insights:
+            evidence = raw_ins.get("evidence")
+            evidence_json = None
+            if evidence is not None:
+                evidence_json = (
+                    evidence if isinstance(evidence, str) else json.dumps(evidence)
+                )
+            insight = Insight(
+                source_id=source_id,
+                competitor_id=competitor_id,
+                text=raw_ins.get("text", ""),
+                sentiment=raw_ins.get("sentiment", "neutral"),
+                sentiment_score=raw_ins.get("sentiment_score", 0.0),
+                persona=raw_ins.get("persona", "Unknown"),
+                quote=raw_ins.get("quote", ""),
+                confidence=raw_ins.get("confidence", 0.5),
+                source_url=raw_ins.get("source_url") or (
+                    primary_url if primary_url and primary_url != "manual" else None
+                ),
+                evidence_json=evidence_json,
+            )
+            db.add(insight)
+            insight_objects.append(insight)
+        await db.flush()
+
+        themes_created = 0
+        for raw_theme in raw_themes:
+            theme = Theme(
+                competitor_id=competitor_id,
+                name=raw_theme.get("name", "Unnamed Theme"),
+                description=raw_theme.get("description", ""),
+                sentiment=raw_theme.get("sentiment", "neutral"),
+                severity_score=raw_theme.get("severity_score", 0.0),
+                frequency=raw_theme.get("frequency", 1),
+                recency_days=raw_theme.get("recency_days", 0),
+                is_weakness=raw_theme.get("is_weakness", False),
+                differentiation_move=raw_theme.get("differentiation_move", ""),
+            )
+            db.add(theme)
+            await db.flush()
+            indices = raw_theme.get("insight_indices", [])
+            for idx in indices:
+                if 0 <= idx < len(insight_objects):
+                    db.add(ThemeInsight(theme_id=theme.id, insight_id=insight_objects[idx].id))
+            themes_created += 1
+        return insight_objects, themes_created
+
+    async def _ingest_from_fixture(
+        self, db: AsyncSession, competitor_id: int, run_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Replay a golden fixture — no network, no LLM."""
+        from fixtures.loader import load_fixture_run
+
+        fid = run_id or FIXTURE_RUN_ID
+        pipe_run = await start_run(
+            db, run_type="ingest", competitor_id=competitor_id, mode="fixture", fixture_id=fid
+        )
+        try:
+            data = load_fixture_run(fid)
+        except FileNotFoundError as e:
+            await finish_run(db, pipe_run, status="error", message=str(e), export=False)
+            await db.commit()
+            return {"status": "error", "message": str(e), "sources_created": 0,
+                    "insights_extracted": 0, "themes_generated": 0}
+
+        sources_created = 0
+        first_source_id = None
+        for src in data["sources"]:
+            source = Source(
+                competitor_id=competitor_id,
+                url=src.get("url"),
+                source_type=src.get("source_type", "fixture"),
+                status="done",
+                raw_content=(src.get("raw_content") or "")[:10000],
+            )
+            db.add(source)
+            await db.flush()
+            first_source_id = first_source_id or source.id
+            sources_created += 1
+
+        if first_source_id is None:
+            source = Source(
+                competitor_id=competitor_id,
+                source_type="fixture",
+                status="done",
+                raw_content="(empty fixture)",
+            )
+            db.add(source)
+            await db.flush()
+            first_source_id = source.id
+            sources_created = 1
+
+        insight_objects, themes_created = await self._persist_insights_and_themes(
+            db, competitor_id, first_source_id, data["insights"], data["themes"]
+        )
+
+        # Optional: materialize fixture artifact + evaluation for proof
+        art = data.get("artifact") or {}
+        if art.get("content") and themes_created:
+            theme_row = (
+                await db.execute(
+                    select(Theme).where(Theme.competitor_id == competitor_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if theme_row:
+                action = ActionItem(
+                    theme_id=theme_row.id,
+                    competitor_id=competitor_id,
+                    action_type=art.get("artifact_type", "battlecard"),
+                    title=f"Fixture: {art.get('theme_name') or theme_row.name}",
+                    status="done",
+                )
+                db.add(action)
+                await db.flush()
+                citations = art.get("citations", [])
+                artifact = Artifact(
+                    action_id=action.id,
+                    content=art["content"],
+                    artifact_type=art.get("artifact_type", "battlecard"),
+                    citations=json.dumps(citations) if not isinstance(citations, str) else citations,
+                    accepted=True,
+                )
+                db.add(artifact)
+                await db.flush()
+                ev = art.get("evaluation") or {}
+                if ev:
+                    db.add(EvaluationScore(
+                        artifact_id=artifact.id,
+                        relevance=ev.get("relevance", 0.5),
+                        evidence_coverage=ev.get("evidence_coverage", 0.5),
+                        hallucination_risk=ev.get("hallucination_risk", 0.5),
+                        actionability=ev.get("actionability", 0.5),
+                        freshness=ev.get("freshness", 0.5),
+                        overall_score=ev.get("overall_score", 0.5),
+                        flagged=ev.get("flagged", False),
+                        flag_reason=ev.get("flag_reason"),
+                    ))
+
+        msg = f"Fixture '{fid}' loaded (no API calls)."
+        result = {
+            "status": "success",
+            "sources_created": sources_created,
+            "insights_extracted": len(insight_objects),
+            "themes_generated": themes_created,
+            "message": msg,
+            "pipeline_run_id": pipe_run.id,
+            "mode": "fixture",
+        }
+        await finish_run(
+            db, pipe_run, status="success", message=msg,
+            sources_created=sources_created,
+            insights_extracted=len(insight_objects),
+            themes_generated=themes_created,
+            summary={"fixture_id": fid},
+            export=False,
+        )
+        await db.commit()
+        return result
+
+    async def _collector_stage(
+        self,
+        *,
+        urls: List[str],
+        raw_texts: List[str],
+        source_type: str,
+        competitor_id: int,
+        db: AsyncSession,
+        run_id: str,
+    ) -> Dict[str, Any]:
+        """
+        Fetch/scrub/chunk sources → structured chunks.json payload.
+        Also creates Source rows (live path). Replay returns saved chunks only.
+        """
+        from datetime import datetime, timezone
+
+        fetched_at = datetime.now(timezone.utc).isoformat()
+        all_chunks: List[Dict[str, Any]] = []
+        sources_payload: List[Dict[str, Any]] = []
+        sources_created = 0
+        errors: List[str] = []
+        first_source_id: Optional[int] = None
+        chunk_index = 0
+
+        for url in urls:
+            source = Source(
+                competitor_id=competitor_id,
+                url=url,
+                source_type=source_type if source_type != "manual" else "web",
+                status="processing",
+            )
+            db.add(source)
+            await db.flush()
+            try:
+                text, detected_type = await self.collector.fetch_url(url)
+                text = self.collector.redact_pii(text)
+                source.raw_content = text[:10000]
+                source.source_type = detected_type
+                source.status = "done"
+                structured = self.collector.build_structured_chunks(
+                    text, source_url=url, run_id=run_id, start_index=chunk_index, fetched_at=fetched_at
+                )
+                chunk_index += len(structured)
+                for ch in structured:
+                    ch["db_source_id"] = source.id
+                all_chunks.extend(structured)
+                sources_payload.append({
+                    "url": url, "source_type": detected_type, "raw_content": text[:10000],
+                })
+                first_source_id = first_source_id or source.id
+                sources_created += 1
+            except Exception as e:
+                source.status = "failed"
+                source.error_message = str(e)[:500]
+                errors.append(f"URL {url}: {str(e)[:200]}")
+                logger.error(f"Failed to fetch {url}: {e}")
+
+        for raw in raw_texts:
+            source = Source(
+                competitor_id=competitor_id,
+                source_type="manual",
+                status="processing",
+            )
+            db.add(source)
+            await db.flush()
+            try:
+                text, stype = self.collector.parse_raw_text(raw)
+                text = self.collector.redact_pii(text)
+                source.raw_content = text[:10000]
+                source.status = "done"
+                structured = self.collector.build_structured_chunks(
+                    text, source_url="manual", run_id=run_id, start_index=chunk_index, fetched_at=fetched_at
+                )
+                chunk_index += len(structured)
+                for ch in structured:
+                    ch["db_source_id"] = source.id
+                all_chunks.extend(structured)
+                sources_payload.append({
+                    "url": None, "source_type": "manual", "raw_content": text[:10000],
+                })
+                first_source_id = first_source_id or source.id
+                sources_created += 1
+            except Exception as e:
+                source.status = "failed"
+                source.error_message = str(e)[:500]
+                errors.append(f"Raw text: {str(e)[:200]}")
+
+        await db.flush()
+        return {
+            "chunks": all_chunks,
+            "sources": sources_payload,
+            "sources_created": sources_created,
+            "errors": errors,
+            "first_source_id": first_source_id,
+        }
+
+    async def _clusterer_stage(
+        self,
+        *,
+        chunks: List[Dict[str, Any]],
+        competitor_name: str,
+        run_id: str,
+    ) -> Dict[str, Any]:
+        """Extract insights + cluster themes; attach stable IDs + validate evidence."""
+        from agents.content_gate import assess_content
+        from agents.citation_validator import validate_insights
+
+        gate = assess_content(chunks)
+        use = gate["usable_chunks"][:10]
+        chunk_ids = [c["chunk_id"] for c in use]
+
+        if gate["flagged"] or not use:
+            logger.warning(
+                f"content_gate flagged run={run_id}: {gate.get('reason')} "
+                f"(usable={gate['n_usable_chunks']}/{gate['n_input_chunks']})"
+            )
+            return {
+                "insights": [],
+                "themes": [],
+                "chunk_ids": chunk_ids,
+                "content_flagged": True,
+                "content_flag_reason": gate.get("reason") or "no usable chunks",
+                "content_gate": gate,
+            }
+
+        from agents.content_gate import apply_thin_input_caps
+
+        # Per-chunk extract so evidence stays specific (not all chunks on every insight)
+        raw_insights = await self.clusterer.extract_insights_from_chunks(
+            use, competitor_name
+        )
+        raw_insights, cit_stats = validate_insights(raw_insights, use, drop_empty=True)
+
+        # Cap insight volume before clustering when source text is thin
+        total_chars = gate.get("total_usable_chars") or sum(
+            len(c.get("text") or "") for c in use
+        )
+        raw_insights, _, pre_cap_stats = apply_thin_input_caps(
+            raw_insights, [], total_chars
+        )
+
+        raw_themes = await self.clusterer.cluster_into_themes(
+            raw_insights, competitor_name
+        )
+        raw_insights, raw_themes, cap_stats = apply_thin_input_caps(
+            raw_insights, raw_themes, total_chars
+        )
+        # Prefer post-cluster stats; keep pre-cap insight truncation note
+        if pre_cap_stats.get("capped"):
+            cap_stats["insights_pre_cluster_capped"] = True
+
+        insights, themes = assign_insight_theme_ids(
+            raw_insights, raw_themes, chunk_ids=chunk_ids, run_id=run_id
+        )
+        return {
+            "insights": insights,
+            "themes": themes,
+            "chunk_ids": chunk_ids,
+            "content_flagged": False,
+            "content_gate": gate,
+            "citation_stats": cit_stats,
+            "thin_input_caps": cap_stats,
+        }
 
     # ── Full Ingestion Pipeline ──────────────────────────────
     async def ingest_sources(
@@ -53,12 +404,257 @@ class Orchestrator:
     ) -> Dict[str, Any]:
         """
         Run full pipeline: fetch URLs / process raw text → extract insights → cluster themes.
-        Returns summary of what was created.
+        Uses fixtures when USE_FIXTURES=1; tool-calling agent when USE_TOOL_AGENT=1.
+        Eval: RIVALIQ_CAPTURE / RIVALIQ_REPLAY via stage boundary (evals/fixtures/).
         """
-        # Verify competitor exists
         comp = await db.get(Competitor, competitor_id)
         if not comp:
             return {"status": "error", "message": f"Competitor {competitor_id} not found"}
+
+        if USE_FIXTURES and not _rivaliq_replay_id():
+            return await self._ingest_from_fixture(db, competitor_id)
+
+        # Fresh eval session per ingest (reads RIVALIQ_* env)
+        reset_eval_session()
+        eval_sess = get_eval_session(reset=True)
+        if eval_sess.active:
+            eval_sess.begin(
+                competitor={
+                    "id": comp.id,
+                    "name": comp.name,
+                    "url": comp.url,
+                    "sector": comp.sector,
+                    "description": comp.description,
+                },
+                extra_meta={"urls": urls, "raw_text_count": len(raw_texts)},
+            )
+            eval_sess.save_input({
+                "competitor": {
+                    "id": comp.id,
+                    "name": comp.name,
+                    "url": comp.url,
+                    "sector": comp.sector,
+                    "description": comp.description,
+                },
+                "urls": urls,
+                "raw_texts": raw_texts,
+                "source_type": source_type,
+            })
+
+        # Eval capture/replay always uses scripted stages (USE_TOOL_AGENT forced off in config)
+        if eval_sess.active:
+            mode = "replay" if eval_sess.is_replay else "capture"
+            pipe_run = await start_run(
+                db, run_type="ingest", competitor_id=competitor_id, mode=mode,
+                fixture_id=eval_sess.run_id,
+            )
+            try:
+                collector_out = await eval_sess.run_stage(
+                    "chunks",
+                    lambda: self._collector_stage(
+                        urls=urls,
+                        raw_texts=raw_texts,
+                        source_type=source_type,
+                        competitor_id=competitor_id,
+                        db=db,
+                        run_id=eval_sess.run_id,
+                    ),
+                )
+                # On replay, recreate Source rows from saved payload if needed
+                if eval_sess.is_replay:
+                    first_source_id = None
+                    for src in collector_out.get("sources") or []:
+                        source = Source(
+                            competitor_id=competitor_id,
+                            url=src.get("url"),
+                            source_type=src.get("source_type", "replay"),
+                            status="done",
+                            raw_content=(src.get("raw_content") or "")[:10000],
+                        )
+                        db.add(source)
+                        await db.flush()
+                        first_source_id = first_source_id or source.id
+                    if first_source_id is None:
+                        source = Source(
+                            competitor_id=competitor_id,
+                            source_type="replay",
+                            status="done",
+                            raw_content="(replay)",
+                        )
+                        db.add(source)
+                        await db.flush()
+                        first_source_id = source.id
+                    collector_out["first_source_id"] = first_source_id
+                    collector_out["sources_created"] = len(collector_out.get("sources") or []) or 1
+                    collector_out.setdefault("errors", [])
+
+                if not collector_out.get("chunks"):
+                    msg = "; ".join(collector_out.get("errors") or []) or "No content"
+                    await finish_run(
+                        db, pipe_run, status="error", message=msg, export=False,
+                        sources_created=collector_out.get("sources_created", 0),
+                    )
+                    await db.commit()
+                    return {
+                        "status": "error",
+                        "sources_created": collector_out.get("sources_created", 0),
+                        "insights_extracted": 0,
+                        "themes_generated": 0,
+                        "message": msg,
+                        "pipeline_run_id": pipe_run.id,
+                        "eval_run_id": eval_sess.run_id,
+                    }
+
+                cluster_out = await eval_sess.run_stage(
+                    "insights",
+                    lambda: self._clusterer_stage(
+                        chunks=collector_out["chunks"],
+                        competitor_name=comp.name,
+                        run_id=eval_sess.run_id,
+                    ),
+                )
+                insight_objects, themes_created = await self._persist_insights_and_themes(
+                    db,
+                    competitor_id,
+                    collector_out["first_source_id"],
+                    cluster_out.get("insights") or [],
+                    cluster_out.get("themes") or [],
+                    (collector_out["chunks"][0]["source_url"] if collector_out["chunks"] else None),
+                )
+                errors = collector_out.get("errors") or []
+                content_flagged = bool(cluster_out.get("content_flagged"))
+                if content_flagged:
+                    errors.append(
+                        cluster_out.get("content_flag_reason")
+                        or "content gate flagged thin/unusable scrape"
+                    )
+                status = "warning" if content_flagged else "success"
+                msg = (
+                    f"Eval {'replay' if eval_sess.is_replay else 'capture'} "
+                    f"run_id={eval_sess.run_id}. "
+                    + (f"Errors: {'; '.join(errors)}" if errors else "OK")
+                )
+                await finish_run(
+                    db, pipe_run, status=status, message=msg,
+                    sources_created=collector_out.get("sources_created", 0),
+                    insights_extracted=len(insight_objects),
+                    themes_generated=themes_created,
+                    summary={
+                        "eval_run_id": eval_sess.run_id,
+                        "mode": mode,
+                        "content_flagged": content_flagged,
+                        "citation_stats": cluster_out.get("citation_stats"),
+                    },
+                )
+                await db.commit()
+                return {
+                    "status": status,
+                    "sources_created": collector_out.get("sources_created", 0),
+                    "insights_extracted": len(insight_objects),
+                    "themes_generated": themes_created,
+                    "message": msg,
+                    "pipeline_run_id": pipe_run.id,
+                    "eval_run_id": eval_sess.run_id,
+                    "mode": mode,
+                    "content_flagged": content_flagged,
+                }
+            except Exception as e:
+                logger.exception("Eval ingest failed")
+                await finish_run(db, pipe_run, status="error", message=str(e)[:500], export=False)
+                await db.commit()
+                return {
+                    "status": "error",
+                    "sources_created": 0,
+                    "insights_extracted": 0,
+                    "themes_generated": 0,
+                    "message": str(e)[:500],
+                    "pipeline_run_id": pipe_run.id,
+                    "eval_run_id": eval_sess.run_id,
+                }
+
+        mode = "agent" if USE_TOOL_AGENT else "live"
+        pipe_run = await start_run(
+            db, run_type="ingest", competitor_id=competitor_id, mode=mode
+        )
+
+        # ── Tool-calling agent path ──────────────────────────
+        if USE_TOOL_AGENT:
+            try:
+                agent = self._get_tool_agent()
+                agent_result = await agent.run_ingest(
+                    comp.name, urls=urls, raw_texts=raw_texts, sector=comp.sector or ""
+                )
+                sources_created = 0
+                first_source_id = None
+                for url in urls:
+                    source = Source(
+                        competitor_id=competitor_id,
+                        url=url,
+                        source_type="agent",
+                        status="done",
+                        raw_content="(fetched via tool agent)",
+                    )
+                    db.add(source)
+                    await db.flush()
+                    first_source_id = first_source_id or source.id
+                    sources_created += 1
+                for raw in raw_texts:
+                    source = Source(
+                        competitor_id=competitor_id,
+                        source_type="manual",
+                        status="done",
+                        raw_content=raw[:10000],
+                    )
+                    db.add(source)
+                    await db.flush()
+                    first_source_id = first_source_id or source.id
+                    sources_created += 1
+                if first_source_id is None:
+                    source = Source(
+                        competitor_id=competitor_id,
+                        source_type="agent",
+                        status="done",
+                        raw_content=agent_result.get("summary", "")[:10000],
+                    )
+                    db.add(source)
+                    await db.flush()
+                    first_source_id = source.id
+                    sources_created = 1
+
+                insight_objects, themes_created = await self._persist_insights_and_themes(
+                    db, competitor_id, first_source_id,
+                    agent_result.get("insights", []),
+                    agent_result.get("themes", []),
+                )
+                msg = agent_result.get("summary") or "Tool-calling agent ingest complete."
+                await finish_run(
+                    db, pipe_run, status="success", message=msg,
+                    sources_created=sources_created,
+                    insights_extracted=len(insight_objects),
+                    themes_generated=themes_created,
+                    tool_calls=agent_result.get("tool_calls"),
+                )
+                await db.commit()
+                return {
+                    "status": "success",
+                    "sources_created": sources_created,
+                    "insights_extracted": len(insight_objects),
+                    "themes_generated": themes_created,
+                    "message": msg,
+                    "pipeline_run_id": pipe_run.id,
+                    "mode": "agent",
+                    "tool_calls": len(agent_result.get("tool_calls") or []),
+                }
+            except Exception as e:
+                logger.exception("Tool agent ingest failed; falling back to scripted pipeline")
+                await finish_run(
+                    db, pipe_run, status="error", message=f"Agent failed: {e}", export=False
+                )
+                await db.commit()
+                # Fall through to scripted path with a new run
+                pipe_run = await start_run(
+                    db, run_type="ingest", competitor_id=competitor_id, mode="live"
+                )
 
         all_chunks = []
         sources_created = 0
@@ -116,74 +712,42 @@ class Orchestrator:
         await db.commit()
 
         if not all_chunks:
-            return {
+            result = {
                 "status": "error" if errors else "warning",
                 "sources_created": sources_created,
                 "insights_extracted": 0,
                 "themes_generated": 0,
                 "message": "; ".join(errors) if errors else "No content to process",
+                "pipeline_run_id": pipe_run.id,
             }
+            await finish_run(
+                db, pipe_run, status=result["status"], message=result["message"],
+                sources_created=sources_created, export=False,
+            )
+            await db.commit()
+            return result
 
-        # Extract insights from chunks
         chunk_texts = [c[0] for c in all_chunks]
         source_urls = [c[1] for c in all_chunks]
         source_ids = [c[2] for c in all_chunks]
-
-        # Group by source for extraction
-        combined_text = "\n\n---\n\n".join(chunk_texts[:10])  # Limit chunks
+        combined_text = "\n\n---\n\n".join(chunk_texts[:10])
         primary_url = source_urls[0] if source_urls else "unknown"
 
         raw_insights = await self.clusterer.extract_insights(
             [combined_text], primary_url, comp.name
         )
-
-        # Store insights
-        insight_objects = []
-        for raw_ins in raw_insights:
-            insight = Insight(
-                source_id=source_ids[0],
-                competitor_id=competitor_id,
-                text=raw_ins.get("text", ""),
-                sentiment=raw_ins.get("sentiment", "neutral"),
-                sentiment_score=raw_ins.get("sentiment_score", 0.0),
-                persona=raw_ins.get("persona", "Unknown"),
-                quote=raw_ins.get("quote", ""),
-                confidence=raw_ins.get("confidence", 0.5),
-                source_url=primary_url if primary_url != "manual" else None,
-            )
-            db.add(insight)
-            insight_objects.append(insight)
-
-        await db.flush()
-
-        # Cluster into themes
         raw_themes = await self.clusterer.cluster_into_themes(raw_insights, comp.name)
+        insight_objects, themes_created = await self._persist_insights_and_themes(
+            db, competitor_id, source_ids[0], raw_insights, raw_themes, primary_url
+        )
 
-        themes_created = 0
-        for raw_theme in raw_themes:
-            theme = Theme(
-                competitor_id=competitor_id,
-                name=raw_theme.get("name", "Unnamed Theme"),
-                description=raw_theme.get("description", ""),
-                sentiment=raw_theme.get("sentiment", "neutral"),
-                severity_score=raw_theme.get("severity_score", 0.0),
-                frequency=raw_theme.get("frequency", 1),
-                recency_days=raw_theme.get("recency_days", 0),
-                is_weakness=raw_theme.get("is_weakness", False),
-                differentiation_move=raw_theme.get("differentiation_move", ""),
-            )
-            db.add(theme)
-            await db.flush()
-
-            # Link insights to theme
-            indices = raw_theme.get("insight_indices", [])
-            for idx in indices:
-                if 0 <= idx < len(insight_objects):
-                    link = ThemeInsight(theme_id=theme.id, insight_id=insight_objects[idx].id)
-                    db.add(link)
-
-            themes_created += 1
-
+        msg = f"Pipeline complete. {'; '.join(errors)}" if errors else "Pipeline complete."
+        await finish_run(
+            db, pipe_run, status="success", message=msg,
+            sources_created=sources_created,
+            insights_extracted=len(insight_objects),
+            themes_generated=themes_created,
+        )
         await db.commit()
 
         return {
@@ -191,7 +755,9 @@ class Orchestrator:
             "sources_created": sources_created,
             "insights_extracted": len(insight_objects),
             "themes_generated": themes_created,
-            "message": f"Pipeline complete. {'; '.join(errors)}" if errors else "Pipeline complete.",
+            "message": msg,
+            "pipeline_run_id": pipe_run.id,
+            "mode": "live",
         }
 
     # ── PDF Ingestion Pipeline ─────────────────────────────────
@@ -310,27 +876,44 @@ class Orchestrator:
         if not comp:
             return {"status": "error", "message": f"Competitor {competitor_id} not found"}
 
+        if USE_FIXTURES and not _rivaliq_replay_id():
+            result = await self._ingest_from_fixture(db, competitor_id)
+            result["message"] = f"[research/fixture] {result.get('message', '')}"
+            return result
+
+        pipe_run = await start_run(
+            db, run_type="research", competitor_id=competitor_id, mode="live"
+        )
+
         # Step 1: Search the internet
         try:
             search_results = await self.collector.research_competitor(
                 comp.name, comp.sector or ""
             )
         except Exception as e:
+            msg = f"Web research failed: {str(e)[:300]}"
+            await finish_run(db, pipe_run, status="error", message=msg, export=False)
+            await db.commit()
             return {
                 "status": "error",
                 "sources_created": 0,
                 "insights_extracted": 0,
                 "themes_generated": 0,
-                "message": f"Web research failed: {str(e)[:300]}",
+                "message": msg,
+                "pipeline_run_id": pipe_run.id,
             }
 
         if not search_results:
+            msg = "No search results found for this competitor."
+            await finish_run(db, pipe_run, status="warning", message=msg, export=False)
+            await db.commit()
             return {
                 "status": "warning",
                 "sources_created": 0,
                 "insights_extracted": 0,
                 "themes_generated": 0,
-                "message": "No search results found for this competitor.",
+                "message": msg,
+                "pipeline_run_id": pipe_run.id,
             }
 
         # Step 2: Fetch top results
@@ -384,12 +967,19 @@ class Orchestrator:
         await db.commit()
 
         if not all_chunks:
+            msg = "; ".join(errors) if errors else "Could not fetch any research results."
+            await finish_run(
+                db, pipe_run, status="error" if errors else "warning",
+                message=msg, sources_created=sources_created, export=False,
+            )
+            await db.commit()
             return {
                 "status": "error" if errors else "warning",
                 "sources_created": sources_created,
                 "insights_extracted": 0,
                 "themes_generated": 0,
-                "message": "; ".join(errors) if errors else "Could not fetch any research results.",
+                "message": msg,
+                "pipeline_run_id": pipe_run.id,
             }
 
         # Step 3: Extract insights
@@ -400,63 +990,33 @@ class Orchestrator:
         raw_insights = await self.clusterer.extract_insights(
             [combined_text], "internet_research", comp.name
         )
-
-        insight_objects = []
-        for raw_ins in raw_insights:
-            insight = Insight(
-                source_id=source_ids[0],
-                competitor_id=competitor_id,
-                text=raw_ins.get("text", ""),
-                sentiment=raw_ins.get("sentiment", "neutral"),
-                sentiment_score=raw_ins.get("sentiment_score", 0.0),
-                persona=raw_ins.get("persona", "Unknown"),
-                quote=raw_ins.get("quote", ""),
-                confidence=raw_ins.get("confidence", 0.5),
-                source_url="internet_research",
-            )
-            db.add(insight)
-            insight_objects.append(insight)
-
-        await db.flush()
-
-        # Step 4: Cluster into themes
         raw_themes = await self.clusterer.cluster_into_themes(raw_insights, comp.name)
-        themes_created = 0
-        for raw_theme in raw_themes:
-            theme = Theme(
-                competitor_id=competitor_id,
-                name=raw_theme.get("name", "Unnamed Theme"),
-                description=raw_theme.get("description", ""),
-                sentiment=raw_theme.get("sentiment", "neutral"),
-                severity_score=raw_theme.get("severity_score", 0.0),
-                frequency=raw_theme.get("frequency", 1),
-                recency_days=raw_theme.get("recency_days", 0),
-                is_weakness=raw_theme.get("is_weakness", False),
-                differentiation_move=raw_theme.get("differentiation_move", ""),
-            )
-            db.add(theme)
-            await db.flush()
-            indices = raw_theme.get("insight_indices", [])
-            for idx in indices:
-                if 0 <= idx < len(insight_objects):
-                    link = ThemeInsight(theme_id=theme.id, insight_id=insight_objects[idx].id)
-                    db.add(link)
-            themes_created += 1
-
-        await db.commit()
+        insight_objects, themes_created = await self._persist_insights_and_themes(
+            db, competitor_id, source_ids[0], raw_insights, raw_themes, "internet_research"
+        )
 
         search_count = len(search_results)
+        msg = (
+            f"Researched '{comp.name}': {search_count} search results found, "
+            f"{sources_created} sources fetched, "
+            f"{len(insight_objects)} insights extracted."
+            + (f" Errors: {'; '.join(errors)}" if errors else "")
+        )
+        await finish_run(
+            db, pipe_run, status="success", message=msg,
+            sources_created=sources_created,
+            insights_extracted=len(insight_objects),
+            themes_generated=themes_created,
+        )
+        await db.commit()
+
         return {
             "status": "success",
             "sources_created": sources_created,
             "insights_extracted": len(insight_objects),
             "themes_generated": themes_created,
-            "message": (
-                f"Researched '{comp.name}': {search_count} search results found, "
-                f"{sources_created} sources fetched, "
-                f"{len(insight_objects)} insights extracted."
-                + (f" Errors: {'; '.join(errors)}" if errors else "")
-            ),
+            "message": msg,
+            "pipeline_run_id": pipe_run.id,
         }
 
     # ── Action + Artifact Generation ─────────────────────────
@@ -494,7 +1054,13 @@ class Orchestrator:
         insights_list = []
         for link in theme.insight_links:
             ins = link.insight
-            insights_list.append({
+            evidence = []
+            if getattr(ins, "evidence_json", None):
+                try:
+                    evidence = json.loads(ins.evidence_json)
+                except (json.JSONDecodeError, TypeError):
+                    evidence = []
+            item = {
                 "text": ins.text,
                 "sentiment": ins.sentiment,
                 "sentiment_score": ins.sentiment_score,
@@ -503,7 +1069,12 @@ class Orchestrator:
                 "confidence": ins.confidence,
                 "source_url": ins.source_url,
                 "source_date": ins.source_date,
-            })
+                "evidence": evidence,
+                "chunk_ids": [
+                    e.get("chunk_id") for e in evidence if isinstance(e, dict) and e.get("chunk_id")
+                ],
+            }
+            insights_list.append(item)
 
         # Get competitor name
         comp = await db.get(Competitor, competitor_id)
@@ -536,28 +1107,172 @@ class Orchestrator:
             await db.commit()
             return action
 
-        # Generate artifact
-        artifact_result = await self.writer.generate_artifact(
-            action_type, theme_dict, insights_list, comp_name
+        # Content gate: no confident artifact without grounded evidence
+        has_evidence = any(
+            (ins.get("evidence") or ins.get("quote")) for ins in insights_list
         )
+        if not insights_list or not has_evidence:
+            artifact = Artifact(
+                action_id=action.id,
+                content=(
+                    f"# Flagged: insufficient grounded evidence\n\n"
+                    f"Theme **{theme.name}** has no verbatim evidence quotes. "
+                    f"Artifact generation skipped (content/citation gate)."
+                ),
+                artifact_type=action_type,
+                citations="[]",
+            )
+            db.add(artifact)
+            await db.flush()
+            db.add(EvaluationScore(
+                artifact_id=artifact.id,
+                relevance=0.2, evidence_coverage=0.1, hallucination_risk=0.3,
+                actionability=0.1, freshness=0.5, overall_score=0.2,
+                flagged=True,
+                flag_reason="No grounded evidence — content/citation gate",
+            ))
+            action.status = "flagged"
+            await db.commit()
+            return action
+
+        eval_sess_peek = get_eval_session()
+        pipe_run = await start_run(
+            db,
+            run_type="action",
+            competitor_id=competitor_id,
+            mode=(
+                "replay" if eval_sess_peek.is_replay
+                else "capture" if eval_sess_peek.capture
+                else "fixture" if USE_FIXTURES
+                else "live"
+            ),
+            fixture_id=(
+                eval_sess_peek.run_id if eval_sess_peek.active
+                else (FIXTURE_RUN_ID if USE_FIXTURES else None)
+            ),
+        )
+
+        if USE_FIXTURES and not _rivaliq_replay_id() and not eval_sess_peek.capture:
+            from fixtures.loader import load_fixture_run
+            try:
+                data = load_fixture_run()
+                art = data.get("artifact") or {}
+                artifact_result = {
+                    "content": art.get("content") or f"# Fixture {action_type}\n\n{theme.name}",
+                    "citations": json.dumps(art.get("citations") or []),
+                }
+                eval_result = art.get("evaluation") or {
+                    "relevance": 0.8, "evidence_coverage": 0.8,
+                    "hallucination_risk": 0.8, "actionability": 0.8,
+                    "freshness": 0.8, "overall_score": 0.8,
+                    "flagged": False, "flag_reason": None,
+                }
+            except Exception:
+                artifact_result = {
+                    "content": f"# Fixture {action_type}\n\nTheme: {theme.name}",
+                    "citations": "[]",
+                }
+                eval_result = {
+                    "relevance": 0.7, "evidence_coverage": 0.7,
+                    "hallucination_risk": 0.7, "actionability": 0.7,
+                    "freshness": 0.7, "overall_score": 0.7,
+                    "flagged": False, "flag_reason": None,
+                }
+        else:
+            eval_sess = get_eval_session()
+
+            # Restore stable IDs from captured insights.json when available
+            if eval_sess.active:
+                try:
+                    from evals_capture import store as eval_store
+                    if eval_store.stage_exists(eval_sess.run_id, "insights"):
+                        saved = eval_store.load_stage(eval_sess.run_id, "insights")
+                        by_text = {
+                            (i.get("text") or "")[:120]: i
+                            for i in (saved.get("insights") or [])
+                        }
+                        for ins in insights_list:
+                            match = by_text.get((ins.get("text") or "")[:120])
+                            if match:
+                                ins["insight_id"] = match.get("insight_id")
+                                ins["chunk_ids"] = list(match.get("chunk_ids") or [])
+                                ins["theme_id"] = match.get("theme_id")
+                except Exception as e:
+                    logger.warning(f"Could not restore insight IDs from fixture: {e}")
+
+            for i, ins in enumerate(insights_list):
+                if not ins.get("insight_id"):
+                    ins["insight_id"] = f"ins_live_{theme_id}_{i:04d}"
+                ins.setdefault("chunk_ids", [])
+                ins.setdefault("theme_id", None)
+
+            # Continue same capture run if ingest just captured; else new session from env
+            if eval_sess.capture or eval_sess.is_replay:
+                async def _write():
+                    return await self.writer.generate_artifact(
+                        action_type, theme_dict, insights_list, comp_name
+                    )
+
+                artifact_result = await eval_sess.run_stage("artifact", _write)
+
+                # Normalize: capture stores a richer artifact blob
+                if isinstance(artifact_result, dict) and "content" in artifact_result:
+                    if "citations" not in artifact_result:
+                        artifact_result["citations"] = "[]"
+                else:
+                    artifact_result = {"content": str(artifact_result), "citations": "[]"}
+
+                async def _eval():
+                    return await self.evaluator.evaluate_artifact(
+                        artifact_result["content"],
+                        action_type,
+                        theme_dict,
+                        insights_list,
+                        artifact_result["citations"]
+                        if isinstance(artifact_result["citations"], str)
+                        else json.dumps(artifact_result["citations"]),
+                    )
+
+                eval_result = await eval_sess.run_stage("scores", _eval)
+
+                if eval_sess.capture:
+                    # Re-save artifact with type/theme metadata for reviewers
+                    from evals_capture import store as eval_store
+                    cites = artifact_result["citations"]
+                    if isinstance(cites, str):
+                        try:
+                            cites = json.loads(cites)
+                        except json.JSONDecodeError:
+                            cites = []
+                    eval_store.save_stage(eval_sess.run_id, "artifact", {
+                        "artifact_type": action_type,
+                        "theme_name": theme.name,
+                        "theme_id": theme_dict.get("theme_id") or getattr(theme, "id", None),
+                        "content": artifact_result["content"],
+                        "citations": cites,
+                    })
+            else:
+                artifact_result = await self.writer.generate_artifact(
+                    action_type, theme_dict, insights_list, comp_name
+                )
+                eval_result = await self.evaluator.evaluate_artifact(
+                    artifact_result["content"],
+                    action_type,
+                    theme_dict,
+                    insights_list,
+                    artifact_result["citations"],
+                )
 
         artifact = Artifact(
             action_id=action.id,
             content=artifact_result["content"],
             artifact_type=action_type,
-            citations=artifact_result["citations"],
+            citations=artifact_result["citations"]
+            if isinstance(artifact_result["citations"], str)
+            else json.dumps(artifact_result["citations"]),
         )
         db.add(artifact)
         await db.flush()
-
-        # Evaluate artifact
-        eval_result = await self.evaluator.evaluate_artifact(
-            artifact.content,
-            action_type,
-            theme_dict,
-            insights_list,
-            artifact_result["citations"],
-        )
 
         evaluation = EvaluationScore(
             artifact_id=artifact.id,
@@ -572,10 +1287,14 @@ class Orchestrator:
         )
         db.add(evaluation)
 
-        # If flagged, update action status
         if eval_result["flagged"]:
             action.status = "flagged"
 
+        await finish_run(
+            db, pipe_run, status="success",
+            message=f"Action {action_type} generated for theme '{theme.name}'",
+            summary={"action_id": action.id, "flagged": eval_result["flagged"]},
+        )
         await db.commit()
         return action
 
@@ -587,6 +1306,34 @@ class Orchestrator:
         comp = await db.get(Competitor, competitor_id)
         if not comp:
             return None
+
+        pipe_run = await start_run(
+            db,
+            run_type="report",
+            competitor_id=competitor_id,
+            mode="fixture" if USE_FIXTURES else "live",
+            fixture_id=FIXTURE_RUN_ID if USE_FIXTURES else None,
+        )
+
+        if USE_FIXTURES:
+            from fixtures.loader import load_fixture_run
+            try:
+                data = load_fixture_run()
+                report_content = json.dumps(data.get("report") or {"title": f"Snapshot: {comp.name}"})
+            except Exception:
+                report_content = json.dumps({
+                    "title": f"Snapshot: {comp.name}",
+                    "swot": {"strengths": [], "weaknesses": [], "opportunities": [], "threats": []},
+                    "positioning_angle": "Fixture mode",
+                    "top_weaknesses": [],
+                    "recommended_actions": [],
+                    "evidence_count": 0,
+                    "theme_count": 0,
+                    "avg_confidence": 0,
+                })
+            await finish_run(db, pipe_run, status="success", message="Fixture report", export=False)
+            await db.commit()
+            return report_content
 
         # Load themes
         themes_result = await db.execute(
@@ -628,4 +1375,11 @@ class Orchestrator:
         report_content = await self.writer.generate_snapshot_report(
             comp.name, themes_list, insights_list
         )
+        await finish_run(
+            db, pipe_run, status="success",
+            message=f"Report generated for {comp.name}",
+            themes_generated=len(themes_list),
+            insights_extracted=len(insights_list),
+        )
+        await db.commit()
         return report_content
