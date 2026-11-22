@@ -118,11 +118,11 @@ class ClustererAgent:
         focus_rules = ""
         if scoped:
             focus_rules = """
-FOCUS RULES (mandatory when SCOPED ANALYSIS CONTEXT is present):
-- ONLY extract insights that clearly relate to the focus area, sector, description, angle, or key questions.
-- Skip generic marketing fluff, unrelated product areas, and off-topic noise.
+FOCUS RULES (when SCOPED ANALYSIS CONTEXT is present):
+- PRIORITIZE insights that relate to the focus area, sector, description, angle, or key questions.
+- Still extract other credible competitive signals if present — do not discard them.
+- Score focus_relevance high (0.7–1.0) for on-focus items, lower (0.0–0.4) for tangential ones.
 - Prefer complaints, gaps, pricing, reliability, and differentiation signals that answer the key questions.
-- If the TEXT has nothing on-focus, return [].
 """
 
         prompt = f"""{scope_block}Analyze the following text about competitor "{competitor_name}" and extract competitive insights.
@@ -178,14 +178,12 @@ Do not include any explanatory text outside the JSON array."""
         for ins in raw if isinstance(raw, list) else []:
             if not isinstance(ins, dict):
                 continue
-            # Drop clearly off-focus when scope is active
-            if scoped:
+            # Soft signal only — never drop here; prioritize_insights_by_focus ranks later
+            if scoped and "focus_relevance" in ins:
                 try:
-                    fr = float(ins.get("focus_relevance", 0.5))
+                    ins["focus_relevance"] = float(ins.get("focus_relevance", 0.5))
                 except (TypeError, ValueError):
-                    fr = 0.5
-                if fr < 0.35:
-                    continue
+                    ins["focus_relevance"] = 0.5
             quote = (ins.get("quote") or "").strip()
             evidence = ins.get("evidence")
             if not isinstance(evidence, list) or not evidence:
@@ -231,12 +229,12 @@ Do not include any explanatory text outside the JSON array."""
         focus_rules = ""
         if scoped:
             focus_rules = """
-FOCUS RULES (mandatory):
-- Form themes that answer the SCOPED ANALYSIS CONTEXT first.
-- Prefer themes aligned with the focus area / key questions; put those first in the array.
-- Merge or drop off-topic insight clusters unless they are clear deal-breakers tied to the focus.
-- Set higher severity_score for on-focus weaknesses we can exploit.
-- Theme names and descriptions MUST reference the focus when applicable.
+FOCUS RULES (when scoped):
+- Form themes that answer the SCOPED ANALYSIS CONTEXT first and list them first in the array.
+- Prefer themes aligned with the focus area / key questions; still include secondary themes if evidence exists.
+- Do not discard off-topic insights — fold them into lower-priority themes or a "Secondary signals" theme.
+- Set higher severity_score and focus_match for on-focus weaknesses we can exploit.
+- Theme names and descriptions should reference the focus when the theme is on-focus.
 """
 
         prompt = f"""{scope_block}You are a competitive intelligence analyst. Given these insights about competitor "{competitor_name}", cluster them into distinct competitive themes.

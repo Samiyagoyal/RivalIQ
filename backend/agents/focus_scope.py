@@ -128,9 +128,11 @@ def prioritize_insights_by_focus(
     keep_min_fraction: float = 0.5,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Attach focus_match_score, sort high→low, optionally drop zero-match when
-    enough on-focus insights exist.
+    Attach focus_match_score and sort high→low. Keeps ALL insights (no hard drop)
+    so off-focus signals remain available; on-focus ones simply rank first.
+    keep_min_fraction is unused (retained for call-site compat).
     """
+    _ = keep_min_fraction  # soft-rank only; do not truncate
     stats: Dict[str, Any] = {
         "applied": False,
         "n_in": len(insights),
@@ -151,6 +153,12 @@ def prioritize_insights_by_focus(
     hits = 0
     for ins in insights:
         score = insight_focus_score(ins, tokens)
+        # Blend LLM focus_relevance (0–1) into ranking when present
+        try:
+            fr = float(ins.get("focus_relevance"))
+            score = score + int(round(fr * 3))
+        except (TypeError, ValueError):
+            pass
         if score > 0:
             hits += 1
         enriched = dict(ins)
@@ -164,19 +172,15 @@ def prioritize_insights_by_focus(
                 pass
         scored.append((score, enriched))
 
-    scored.sort(key=lambda x: (-x[0], -float(x[1].get("confidence") or 0)))
-    with_hit = [c for s, c in scored if s > 0]
-    without = [c for s, c in scored if s == 0]
-    ranked = with_hit + without
-
-    keep_n = max(1, int(len(insights) * keep_min_fraction + 0.999))
-    if with_hit and len(with_hit) >= keep_n:
-        # Strong filter: keep all hits, drop off-focus when we have enough
-        out = with_hit
-    elif with_hit:
-        out = ranked[: max(keep_n, len(with_hit))]
-    else:
-        out = ranked  # no keyword hits — keep all
+    # Sort by focus match, then LLM focus_relevance, then confidence — keep everyone
+    scored.sort(
+        key=lambda x: (
+            -x[0],
+            -float(x[1].get("focus_relevance") or 0),
+            -float(x[1].get("confidence") or 0),
+        )
+    )
+    out = [c for _, c in scored]
 
     stats["applied"] = True
     stats["n_out"] = len(out)
