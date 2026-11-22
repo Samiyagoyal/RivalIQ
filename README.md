@@ -40,10 +40,10 @@ Full-stack competitive intelligence: ingest public competitor signals → extrac
 | Concern | Choice |
 |---------|--------|
 | UI | React + Vite + Tailwind |
-| API / DB | FastAPI + SQLite |
+| API / DB | FastAPI + SQLite (in-process orchestrator — not an external agent host) |
 | LLM | Anthropic Claude and/or Gemini (`LLM_PROVIDER`) |
 | Agent loop | Claude native tool use (`USE_TOOL_AGENT=1`) |
-| Runtime quality | LLM-as-judge (optional White Circle) |
+| Runtime quality | Built-in LLM-as-judge (same 5 rubrics as offline evals) |
 | Offline evals | `evals/` harness + `backend/tests/evals/` (DeepEval optional) |
 | Observability | Langfuse (optional) |
 | Credit-safe demos | `USE_FIXTURES=1` + `acme_saas_v1` + Monitoring seed |
@@ -130,7 +130,7 @@ rivaliq/
 │   ├── agents/           # collector, clusterer, writer, evaluator, gates, tool_agent, orchestrator
 │   ├── fixtures/         # golden acme_saas_v1 + loader (exported run_* usually local-only)
 │   ├── evals_capture/    # RIVALIQ_CAPTURE / REPLAY stage I/O
-│   ├── integrations/     # model_gateway, tracing (Langfuse), whitecircle
+│   ├── integrations/     # model_gateway (Claude/Gemini), tracing (Langfuse)
 │   ├── services/         # PipelineRun helpers
 │   ├── routes/           # competitors, sources, themes, actions, reports, monitoring, runs
 │   ├── scripts/          # seed_fixtures.py
