@@ -26,18 +26,34 @@ async def init_db():
         )
         await conn.run_sync(Base.metadata.create_all)
 
-        # Lightweight SQLite column add for groundedness evidence (idempotent)
-        def _ensure_insight_evidence(sync_conn):
+        # Lightweight SQLite column adds (idempotent)
+        def _ensure_columns(sync_conn):
             try:
-                cols = {
+                insight_cols = {
                     row[1]
                     for row in sync_conn.exec_driver_sql("PRAGMA table_info(insights)").fetchall()
                 }
-                if "evidence_json" not in cols:
+                if "evidence_json" not in insight_cols:
                     sync_conn.exec_driver_sql(
                         "ALTER TABLE insights ADD COLUMN evidence_json TEXT"
                     )
             except Exception:
                 pass
+            try:
+                comp_cols = {
+                    row[1]
+                    for row in sync_conn.exec_driver_sql(
+                        "PRAGMA table_info(competitors)"
+                    ).fetchall()
+                }
+                for col, decl in (
+                    ("focus_area", "ALTER TABLE competitors ADD COLUMN focus_area VARCHAR(500)"),
+                    ("our_angle", "ALTER TABLE competitors ADD COLUMN our_angle TEXT"),
+                    ("key_questions", "ALTER TABLE competitors ADD COLUMN key_questions TEXT"),
+                ):
+                    if col not in comp_cols:
+                        sync_conn.exec_driver_sql(decl)
+            except Exception:
+                pass
 
-        await conn.run_sync(_ensure_insight_evidence)
+        await conn.run_sync(_ensure_columns)

@@ -15,6 +15,10 @@ class Competitor(Base):
     url = Column(String(500), nullable=True)
     sector = Column(String(255), nullable=True)
     description = Column(Text, nullable=True)
+    # Stage 2 scoped analysis (updated on each ingest)
+    focus_area = Column(String(500), nullable=True)
+    our_angle = Column(Text, nullable=True)
+    key_questions = Column(Text, nullable=True)  # JSON array of strings
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
 

@@ -5,7 +5,7 @@ from typing import List, Optional
 
 from database import get_db, async_session
 from models import Source
-from schemas import SourceCreate, SourceOut, IngestRequest, IngestResponse, ReportCreate
+from schemas import SourceCreate, SourceOut, IngestRequest, IngestResponse, ResearchRequest
 from agents.orchestrator import get_orchestrator
 
 router = APIRouter(prefix="/api/sources", tags=["sources"])
@@ -48,6 +48,9 @@ async def ingest_sources(data: IngestRequest, db: AsyncSession = Depends(get_db)
         urls=data.urls,
         raw_texts=data.raw_texts,
         source_type=data.source_type,
+        focus_area=data.focus_area,
+        our_angle=data.our_angle,
+        key_questions=data.key_questions,
     )
 
     return IngestResponse(
@@ -56,6 +59,9 @@ async def ingest_sources(data: IngestRequest, db: AsyncSession = Depends(get_db)
         insights_extracted=result.get("insights_extracted", 0),
         themes_generated=result.get("themes_generated", 0),
         message=result.get("message", ""),
+        pipeline_run_id=result.get("pipeline_run_id"),
+        mode=result.get("mode"),
+        content_flagged=result.get("content_flagged"),
     )
 
 
@@ -105,14 +111,21 @@ async def upload_pdf(
 
 @router.post("/research", response_model=IngestResponse)
 async def research_competitor(
-    data: ReportCreate,
+    data: ResearchRequest,
     db: AsyncSession = Depends(get_db),
 ):
     """
     Auto-research a competitor on the internet: search for reviews, complaints,
     comparisons, and ingest the results through the pipeline.
+    Pass focus_area / our_angle / key_questions to scope discovery and ranking.
     """
-    result = await get_orchestrator().research_and_ingest(db=db, competitor_id=data.competitor_id)
+    result = await get_orchestrator().research_and_ingest(
+        db=db,
+        competitor_id=data.competitor_id,
+        focus_area=data.focus_area,
+        our_angle=data.our_angle,
+        key_questions=data.key_questions,
+    )
 
     return IngestResponse(
         status=result["status"],
@@ -120,6 +133,8 @@ async def research_competitor(
         insights_extracted=result.get("insights_extracted", 0),
         themes_generated=result.get("themes_generated", 0),
         message=result.get("message", ""),
+        pipeline_run_id=result.get("pipeline_run_id"),
+        mode=result.get("mode"),
     )
 
 

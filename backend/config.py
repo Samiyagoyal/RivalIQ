@@ -47,6 +47,16 @@ MODERATELY_THIN_CHARS = int(os.getenv("MODERATELY_THIN_CHARS", "2500"))
 MODERATELY_THIN_MAX_THEMES = int(os.getenv("MODERATELY_THIN_MAX_THEMES", "3"))
 MODERATELY_THIN_MAX_INSIGHTS = int(os.getenv("MODERATELY_THIN_MAX_INSIGHTS", "5"))
 MAX_EVIDENCE_PER_INSIGHT = int(os.getenv("MAX_EVIDENCE_PER_INSIGHT", "3"))
+# Stage 1 scraper: treat as thin enough to try Firecrawl / flag shallow hubs-PDPs
+STATIC_MIN_CHARS = int(os.getenv("STATIC_MIN_CHARS", "800"))
+SHALLOW_MIN_CHARS = int(os.getenv("SHALLOW_MIN_CHARS", "1500"))
+MIN_UNIQUE_SENTENCES = int(os.getenv("MIN_UNIQUE_SENTENCES", "4"))
+MAX_DUP_PARAGRAPH_RATIO = float(os.getenv("MAX_DUP_PARAGRAPH_RATIO", "0.35"))
+
+# ── Firecrawl (Stage 1 paid scrape fallback) ───────────────
+FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY", "")
+FIRECRAWL_BASE_URL = os.getenv("FIRECRAWL_BASE_URL", "https://api.firecrawl.dev/v1")
+USE_FIRECRAWL = bool(FIRECRAWL_API_KEY)
 
 # ── Fixture / replay mode (save API credits) ───────────────
 USE_FIXTURES = os.getenv("USE_FIXTURES", "").lower() in ("1", "true", "yes")

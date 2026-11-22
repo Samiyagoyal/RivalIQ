@@ -60,11 +60,19 @@ export const api = {
     return res.json();
   },
 
-  // Internet Research
-  researchCompetitor: (competitorId: number) =>
+  // Internet Research (pass focus/context to scope URL discovery)
+  researchCompetitor: (
+    competitorId: number,
+    opts?: { focus_area?: string; our_angle?: string; key_questions?: string[] },
+  ) =>
     request<IngestResponse>('/sources/research', {
       method: 'POST',
-      body: JSON.stringify({ competitor_id: competitorId }),
+      body: JSON.stringify({
+        competitor_id: competitorId,
+        focus_area: opts?.focus_area,
+        our_angle: opts?.our_angle,
+        key_questions: opts?.key_questions,
+      }),
     }),
 
   // Themes

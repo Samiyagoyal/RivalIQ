@@ -9,6 +9,9 @@ class CompetitorCreate(BaseModel):
     url: Optional[str] = None
     sector: Optional[str] = None
     description: Optional[str] = None
+    focus_area: Optional[str] = None
+    our_angle: Optional[str] = None
+    key_questions: Optional[List[str]] = None
 
 class CompetitorOut(BaseModel):
     id: int
@@ -16,6 +19,9 @@ class CompetitorOut(BaseModel):
     url: Optional[str]
     sector: Optional[str]
     description: Optional[str]
+    focus_area: Optional[str] = None
+    our_angle: Optional[str] = None
+    key_questions: Optional[List[str]] = None
     created_at: datetime
     source_count: int = 0
     theme_count: int = 0
@@ -198,6 +204,10 @@ class IngestRequest(BaseModel):
     urls: List[str] = []
     raw_texts: List[str] = []
     source_type: str = "manual"
+    # Stage 2 scoped input (focus_area required in product UI; optional for replay/compat)
+    focus_area: Optional[str] = None
+    our_angle: Optional[str] = None
+    key_questions: Optional[List[str]] = None
 
 class IngestResponse(BaseModel):
     status: str
@@ -208,6 +218,15 @@ class IngestResponse(BaseModel):
     pipeline_run_id: Optional[int] = None
     mode: Optional[str] = None
     tool_calls: Optional[int] = None
+    content_flagged: Optional[bool] = None
+
+
+class ResearchRequest(BaseModel):
+    """Auto-research a competitor; optional Stage 2 focus scopes URL discovery + ranking."""
+    competitor_id: int
+    focus_area: Optional[str] = None
+    our_angle: Optional[str] = None
+    key_questions: Optional[List[str]] = None
 
 
 # ── Pipeline runs / fixtures ─────────────────────────────────

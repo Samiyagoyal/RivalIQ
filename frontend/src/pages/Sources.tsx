@@ -20,6 +20,9 @@ export default function Sources() {
   const [loading, setLoading] = useState(true);
   const [showIngest, setShowIngest] = useState(false);
   const [selectedCompetitor, setSelectedCompetitor] = useState<number>(0);
+  const [focusArea, setFocusArea] = useState('');
+  const [ourAngle, setOurAngle] = useState('');
+  const [keyQuestions, setKeyQuestions] = useState('');
   const [urls, setUrls] = useState('');
   const [rawText, setRawText] = useState('');
   const [ingesting, setIngesting] = useState(false);
@@ -46,12 +49,27 @@ export default function Sources() {
     ]).then(([s, c]) => {
       setSources(s);
       setCompetitors(c);
-      if (c.length > 0 && selectedCompetitor === 0) setSelectedCompetitor(c[0].id);
+      if (c.length > 0 && selectedCompetitor === 0) {
+        setSelectedCompetitor(c[0].id);
+        setFocusArea(c[0].focus_area || '');
+        setOurAngle(c[0].our_angle || '');
+        setKeyQuestions((c[0].key_questions || []).join('\n'));
+      }
       setLoading(false);
     });
   };
 
   useEffect(load, []);
+
+  const onSelectCompetitor = (id: number) => {
+    setSelectedCompetitor(id);
+    const c = competitors.find(x => x.id === id);
+    if (c) {
+      setFocusArea(c.focus_area || '');
+      setOurAngle(c.our_angle || '');
+      setKeyQuestions((c.key_questions || []).join('\n'));
+    }
+  };
 
   const loadPreviewData = async (competitorId: number) => {
     setPreviewLoading(true);
@@ -73,14 +91,25 @@ export default function Sources() {
 
   const handleIngest = async () => {
     if (!selectedCompetitor) { setError('Select a competitor'); return; }
+    const focus = focusArea.trim();
+    if (!focus) { setError('Focus area is required (e.g. incident management, pricing)'); return; }
     const urlList = urls.split('\n').map(u => u.trim()).filter(Boolean);
     const textList = rawText.trim() ? [rawText.trim()] : [];
     if (urlList.length === 0 && textList.length === 0) {
       setError('Provide at least one URL or paste some text'); return;
     }
+    const questions = keyQuestions.split('\n').map(q => q.trim()).filter(Boolean);
     setIngesting(true); setError(''); setIngestResult(null); setShowPreview(false);
     try {
-      const result = await api.ingestSources({ competitor_id: selectedCompetitor, urls: urlList, raw_texts: textList, source_type: 'manual' });
+      const result = await api.ingestSources({
+        competitor_id: selectedCompetitor,
+        urls: urlList,
+        raw_texts: textList,
+        source_type: 'manual',
+        focus_area: focus,
+        our_angle: ourAngle.trim() || undefined,
+        key_questions: questions.length ? questions : undefined,
+      });
       setIngestResult(result); load();
       if (result.status === 'success' && result.insights_extracted > 0) await loadPreviewData(selectedCompetitor);
     } catch (e: any) { setError(e.message); }
@@ -103,9 +132,19 @@ export default function Sources() {
 
   const handleResearch = async () => {
     if (!selectedCompetitor) { setError('Select a competitor'); return; }
+    const focus = focusArea.trim();
+    if (!focus) {
+      setError('Focus area is required for research (e.g. pricing, AI models, enterprise security)');
+      return;
+    }
+    const questions = keyQuestions.split('\n').map(q => q.trim()).filter(Boolean);
     setResearching(true); setError(''); setIngestResult(null); setShowPreview(false);
     try {
-      const result = await api.researchCompetitor(selectedCompetitor);
+      const result = await api.researchCompetitor(selectedCompetitor, {
+        focus_area: focus,
+        our_angle: ourAngle.trim() || undefined,
+        key_questions: questions.length ? questions : undefined,
+      });
       setIngestResult(result); load();
       if (result.status === 'success' && result.insights_extracted > 0) await loadPreviewData(selectedCompetitor);
     } catch (e: any) { setError(e.message); }
@@ -295,12 +334,51 @@ export default function Sources() {
             />
           )}
 
-          {/* Competitor selector */}
-          <div>
-            <label className="label">Competitor</label>
-            <select className="input" value={selectedCompetitor} onChange={e => setSelectedCompetitor(Number(e.target.value))}>
-              {competitors.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </select>
+          {/* Competitor + focus (Stage 2 scoped input) */}
+          <div className="space-y-4">
+            <div>
+              <label className="label">Competitor</label>
+              <select
+                className="input"
+                value={selectedCompetitor}
+                onChange={e => onSelectCompetitor(Number(e.target.value))}
+              >
+                {competitors.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="label">Focus area <span className="text-red-400/80">*</span></label>
+              <input
+                className="input"
+                placeholder="e.g. incident management, foldable phones, QSR value menu"
+                value={focusArea}
+                onChange={e => setFocusArea(e.target.value)}
+                disabled={isBusy}
+              />
+              <p className="text-[10px] text-zinc-700 mt-1">
+                Required — scopes chunk ranking and writer context (not a new artifact format).
+              </p>
+            </div>
+            <div>
+              <label className="label">Our angle <span className="text-zinc-600 font-normal">(optional)</span></label>
+              <input
+                className="input"
+                placeholder="Our product / positioning vs this competitor"
+                value={ourAngle}
+                onChange={e => setOurAngle(e.target.value)}
+                disabled={isBusy}
+              />
+            </div>
+            <div>
+              <label className="label">Key questions <span className="text-zinc-600 font-normal">(optional, one per line)</span></label>
+              <textarea
+                className="input min-h-[72px] text-sm"
+                placeholder={"How do they price this?\nWhat gaps do customers cite?"}
+                value={keyQuestions}
+                onChange={e => setKeyQuestions(e.target.value)}
+                disabled={isBusy}
+              />
+            </div>
           </div>
 
           {/* URL/Text inputs */}
