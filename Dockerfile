@@ -25,6 +25,11 @@ COPY --from=frontend-build /app/frontend/dist frontend/dist
 
 # Railway injects PORT env var (default 8000)
 ENV PORT=8000
+# Default to fixture demo so free deploys work without Anthropic credits.
+# Set USE_FIXTURES=0 + ANTHROPIC_API_KEY in Railway for live AI.
+ENV USE_FIXTURES=1
+ENV FIXTURE_RUN_ID=acme_saas_v1
+ENV USE_TOOL_AGENT=0
 
 EXPOSE ${PORT}
 

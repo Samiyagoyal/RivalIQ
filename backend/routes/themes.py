@@ -1,19 +1,54 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select
 from sqlalchemy.orm import selectinload
-from typing import List
+from typing import List, Optional
+import json
 
 from database import get_db
 from models import Theme, ThemeInsight, Insight
-from schemas import ThemeOut, InsightOut
+from schemas import ThemeOut, InsightOut, EvidenceItem
 
 router = APIRouter(prefix="/api/themes", tags=["themes"])
 
 
+def _parse_evidence(ins: Insight) -> list:
+    raw = getattr(ins, "evidence_json", None)
+    if not raw:
+        # Backward compat: synthesize from quote + source_url
+        if ins.quote:
+            return [EvidenceItem(url=ins.source_url, quote=ins.quote)]
+        return []
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(data, list):
+            return []
+        return [EvidenceItem(**{k: e.get(k) for k in ("chunk_id", "url", "quote")}) for e in data if isinstance(e, dict)]
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return []
+
+
+def _insight_out(ins: Insight) -> InsightOut:
+    return InsightOut(
+        id=ins.id,
+        source_id=ins.source_id,
+        competitor_id=ins.competitor_id,
+        text=ins.text,
+        sentiment=ins.sentiment,
+        sentiment_score=ins.sentiment_score,
+        persona=ins.persona,
+        quote=ins.quote,
+        confidence=ins.confidence,
+        source_url=ins.source_url,
+        source_date=ins.source_date,
+        evidence=_parse_evidence(ins),
+        created_at=ins.created_at,
+    )
+
+
 @router.get("", response_model=List[ThemeOut])
 async def list_themes(
-    competitor_id: int = None, db: AsyncSession = Depends(get_db)
+    competitor_id: Optional[int] = None, db: AsyncSession = Depends(get_db)
 ):
     query = (
         select(Theme)
@@ -28,17 +63,7 @@ async def list_themes(
 
     out = []
     for t in themes:
-        insights = []
-        for link in t.insight_links:
-            ins = link.insight
-            insights.append(InsightOut(
-                id=ins.id, source_id=ins.source_id, competitor_id=ins.competitor_id,
-                text=ins.text, sentiment=ins.sentiment, sentiment_score=ins.sentiment_score,
-                persona=ins.persona, quote=ins.quote, confidence=ins.confidence,
-                source_url=ins.source_url, source_date=ins.source_date,
-                created_at=ins.created_at,
-            ))
-
+        insights = [_insight_out(link.insight) for link in t.insight_links]
         out.append(ThemeOut(
             id=t.id, competitor_id=t.competitor_id, name=t.name,
             description=t.description, sentiment=t.sentiment,
@@ -49,6 +74,17 @@ async def list_themes(
             insights=insights,
         ))
     return out
+
+
+@router.get("/insights/all", response_model=List[InsightOut])
+async def list_insights(
+    competitor_id: Optional[int] = None, db: AsyncSession = Depends(get_db)
+):
+    query = select(Insight).order_by(Insight.created_at.desc())
+    if competitor_id:
+        query = query.where(Insight.competitor_id == competitor_id)
+    result = await db.execute(query)
+    return [_insight_out(ins) for ins in result.scalars().all()]
 
 
 @router.get("/{theme_id}", response_model=ThemeOut)
@@ -62,16 +98,7 @@ async def get_theme(theme_id: int, db: AsyncSession = Depends(get_db)):
     if not theme:
         raise HTTPException(status_code=404, detail="Theme not found")
 
-    insights = []
-    for link in theme.insight_links:
-        ins = link.insight
-        insights.append(InsightOut(
-            id=ins.id, source_id=ins.source_id, competitor_id=ins.competitor_id,
-            text=ins.text, sentiment=ins.sentiment, sentiment_score=ins.sentiment_score,
-            persona=ins.persona, quote=ins.quote, confidence=ins.confidence,
-            source_url=ins.source_url, source_date=ins.source_date,
-            created_at=ins.created_at,
-        ))
+    insights = [_insight_out(link.insight) for link in theme.insight_links]
 
     return ThemeOut(
         id=theme.id, competitor_id=theme.competitor_id, name=theme.name,
@@ -82,14 +109,3 @@ async def get_theme(theme_id: int, db: AsyncSession = Depends(get_db)):
         created_at=theme.created_at, insight_count=len(insights),
         insights=insights,
     )
-
-
-@router.get("/insights/all", response_model=List[InsightOut])
-async def list_insights(
-    competitor_id: int = None, db: AsyncSession = Depends(get_db)
-):
-    query = select(Insight).order_by(Insight.created_at.desc())
-    if competitor_id:
-        query = query.where(Insight.competitor_id == competitor_id)
-    result = await db.execute(query)
-    return result.scalars().all()

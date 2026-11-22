@@ -1,0 +1,17 @@
+[
+  {
+    "url": "https://www.g2.com/products/acme-analytics/reviews",
+    "source_type": "g2",
+    "raw_content": "Acme Analytics Reviews (G2)\n\nRating: 3.8 / 5 based on 142 reviews\n\nReview by Sarah K (Product Manager, Mid-Market SaaS):\n\"The dashboards look great but pricing jumped 40% at renewal with almost no notice. Our finance team was blindsided. Support tickets for export bugs sat for 2 weeks.\"\n\nReview by DevOps Lead at Series B startup:\n\"Onboarding took 6 weeks instead of the 2 weeks sales promised. Documentation for the API is incomplete — half the endpoints return undocumented error codes. Integration with Snowflake works but breaks silently when schemas change.\"\n\nReview by VP Marketing:\n\"Competitive with Amplitude on funnels, but cohort analysis is weaker. Their AI insights panel hallucinates metrics we don't track. Would not recommend for enterprise yet — SOC2 is fine but SSO setup is painful.\"\n\nPros: Clean UI, solid funnel reports, good Connector marketplace\nCons: Surprise price increases, slow support, weak cohorting, incomplete API docs"
+  },
+  {
+    "url": "https://old.reddit.com/r/SaaS/comments/acme_pricing",
+    "source_type": "reddit",
+    "raw_content": "r/SaaS — Anyone else hit with Acme Analytics renewal shock?\n\nOP: We went from $18k to $26k ARR overnight. AE said 'new packaging'. No grandfathering.\n\nComment (CSM at rival vendor): Classic land-and-expand bait. Their sales deck still shows old SKUs.\n\nComment (ex-Acme AE): Internal quota pressure. Product roadmap for 'usage-based' has slipped 3 quarters. Customers complaining about export reliability — CSV exports truncate at 50k rows without warning.\n\nComment (PM): Their Notion-like docs site is outdated. Tried to evaluate vs Heap — Heap won on session replay; Acme won on SQL access for analysts."
+  },
+  {
+    "url": "manual",
+    "source_type": "manual",
+    "raw_content": "Internal win/loss note (anonymized):\nLost deal at Contoso Corp — buyer cited Acme's pricing opacity and slow enterprise SSO. Win theme for us: transparent packaging + 48h support SLA. Contoso also mentioned Acme's cohort builder 'feels abandoned'."
+  }
+]

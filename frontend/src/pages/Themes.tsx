@@ -180,21 +180,42 @@ export default function Themes() {
                         </h4>
                         {theme.insights.length > 0 ? (
                           <div className="space-y-2.5">
-                            {theme.insights.map(ins => (
+                            {theme.insights.map(ins => {
+                              const evidence = (ins.evidence && ins.evidence.length > 0)
+                                ? ins.evidence
+                                : (ins.quote
+                                  ? [{ quote: ins.quote, url: ins.source_url }]
+                                  : []);
+                              return (
                               <div key={ins.id} className="bg-white/[0.03] p-3 rounded-xl border border-white/[0.04]">
                                 <p className="text-sm text-zinc-300 leading-relaxed">{ins.text}</p>
-                                {ins.quote && (
-                                  <blockquote className="mt-2 pl-3 border-l-2 border-brand-500/30 text-xs text-zinc-500 italic">
-                                    "{ins.quote}"
-                                  </blockquote>
-                                )}
+                                {evidence.map((ev, ei) => (
+                                  <div key={ei} className="mt-2">
+                                    {ev.quote && (
+                                      <blockquote className="pl-3 border-l-2 border-brand-500/30 text-xs text-zinc-500 italic">
+                                        "{ev.quote}"
+                                      </blockquote>
+                                    )}
+                                    {(ev.url || ins.source_url) && (
+                                      <a
+                                        href={ev.url || ins.source_url || '#'}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="mt-1 inline-block text-[10px] text-brand-400 hover:underline truncate max-w-full"
+                                      >
+                                        {ev.url || ins.source_url}
+                                      </a>
+                                    )}
+                                  </div>
+                                ))}
                                 <div className="flex items-center gap-3 mt-2 text-[10px] text-zinc-600">
                                   <SentimentBadge sentiment={ins.sentiment} score={ins.sentiment_score} />
                                   {ins.persona && <span>{ins.persona}</span>}
                                   <span className="font-mono">{Math.round(ins.confidence * 100)}% conf.</span>
                                 </div>
                               </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         ) : (
                           <p className="text-sm text-zinc-600 italic">No linked insights</p>

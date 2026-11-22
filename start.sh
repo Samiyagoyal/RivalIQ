@@ -16,7 +16,7 @@ if [ ! -f "$ROOT_DIR/.env" ]; then
   echo "No .env file found. Creating from .env.example..."
   cp "$ROOT_DIR/.env.example" "$ROOT_DIR/.env"
   echo "Edit .env to add your ANTHROPIC_API_KEY for live mode."
-  echo "Running in DEMO mode (mock data) for now."
+  echo "Tip: set USE_FIXTURES=1 to demo with golden fixtures (no API credits)."
   echo ""
 fi
 
@@ -39,8 +39,8 @@ run_uvicorn() {
     echo "  'uv' not found — using backend/.venv (pip)"
     if [ ! -d .venv ]; then
       python3 -m venv .venv
-      .venv/bin/pip install -q fastapi uvicorn sqlalchemy pydantic pydantic-settings \
-        anthropic httpx beautifulsoup4 python-dotenv aiosqlite python-multipart greenlet pypdf
+      .venv/bin/pip install -q fastapi 'uvicorn[standard]' sqlalchemy pydantic pydantic-settings \
+        anthropic httpx beautifulsoup4 python-dotenv aiosqlite python-multipart greenlet pypdf langfuse
     fi
     .venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port "$BACKEND_PORT" --reload "$@"
   fi

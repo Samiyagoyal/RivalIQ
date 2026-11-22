@@ -1,7 +1,7 @@
 import type {
   Competitor, CompetitorCreate, Source, Theme, Insight,
   Action, ActionCreate, Report, MonitoringSummary,
-  IngestRequest, IngestResponse,
+  IngestRequest, IngestResponse, PipelineRun, SeedFixtureResponse,
 } from '../types';
 
 const BASE = '/api';
@@ -106,6 +106,21 @@ export const api = {
   // Monitoring
   getMonitoring: () => request<MonitoringSummary>('/monitoring'),
 
+  // Pipeline runs / fixtures
+  listRuns: (competitorId?: number) =>
+    request<PipelineRun[]>(
+      `/runs${competitorId ? `?competitor_id=${competitorId}` : ''}`
+    ),
+  seedFixture: (fixtureId?: string) =>
+    request<SeedFixtureResponse>(
+      `/runs/seed${fixtureId ? `?fixture_id=${encodeURIComponent(fixtureId)}` : ''}`,
+      { method: 'POST' }
+    ),
+  exportRun: (runId: number) =>
+    request<{ status: string; export_path: string }>(`/runs/${runId}/export`, {
+      method: 'POST',
+    }),
+
   // Health
   health: () => request<{
     status: string;
@@ -114,6 +129,9 @@ export const api = {
       blaxel: boolean;
       anthropic: boolean;
       whitecircle: boolean;
+      langfuse?: boolean;
+      fixtures?: boolean;
+      tool_agent?: boolean;
       lovable: boolean;
     };
   }>('/health'),

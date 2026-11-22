@@ -1,0 +1,49 @@
+{
+  "title": "Competitive Snapshot: Acme Analytics",
+  "swot": {
+    "strengths": [
+      "Clean UI and solid funnel reporting",
+      "Connector marketplace valued by PMs"
+    ],
+    "weaknesses": [
+      "Surprise renewal pricing and opaque packaging",
+      "Slow support and oversold onboarding timelines",
+      "Export truncation and incomplete API docs",
+      "Weaker cohorts / unreliable AI insights vs Amplitude"
+    ],
+    "opportunities": [
+      "Win on transparent commercial terms and SLAs",
+      "Target technical buyers frustrated by export/API gaps"
+    ],
+    "threats": [
+      "Acme may ship usage-based packaging if roadmap unblocks",
+      "Amplitude/Heap still stronger on session/cohort narratives"
+    ]
+  },
+  "positioning_angle": "Be the trustworthy analytics partner: predictable pricing, fast support, and exports that do not silently truncate.",
+  "top_weaknesses": [
+    {
+      "name": "Surprise pricing & packaging opacity",
+      "severity": 0.91,
+      "evidence": "G2 and Reddit renewal shock reports"
+    },
+    {
+      "name": "Slow support & implementation",
+      "severity": 0.82,
+      "evidence": "2-week ticket idle; 6-week onboarding"
+    },
+    {
+      "name": "Data export & API reliability gaps",
+      "severity": 0.78,
+      "evidence": "50k CSV truncation; incomplete API docs"
+    }
+  ],
+  "recommended_actions": [
+    "Publish battlecard on pricing opacity with talk tracks",
+    "Create messaging draft contrasting 48h SLA vs Acme support lag",
+    "Open roadmap ticket for export fidelity demo assets"
+  ],
+  "evidence_count": 8,
+  "theme_count": 4,
+  "avg_confidence": 0.86
+}

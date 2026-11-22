@@ -54,6 +54,8 @@ class Insight(Base):
     confidence = Column(Float, default=0.5)
     source_url = Column(String(1000), nullable=True)
     source_date = Column(String(50), nullable=True)
+    # JSON list of {chunk_id, url, quote} — 1–3 grounded evidence items
+    evidence_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
     source = relationship("Source", back_populates="insights")
@@ -153,3 +155,27 @@ class Report(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
     competitor = relationship("Competitor", back_populates="reports")
+
+
+class PipelineRun(Base):
+    """First-class history of ingest/research/action pipeline executions (proof of work)."""
+    __tablename__ = "pipeline_runs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    competitor_id = Column(Integer, ForeignKey("competitors.id"), nullable=True)
+    run_type = Column(String(50), nullable=False)  # ingest, research, pdf, action, report, seed
+    mode = Column(String(20), default="live")  # live | fixture | agent
+    status = Column(String(20), default="running")  # running, success, error, warning
+    fixture_id = Column(String(100), nullable=True)
+    trace_id = Column(String(200), nullable=True)
+    export_path = Column(String(500), nullable=True)
+    sources_created = Column(Integer, default=0)
+    insights_extracted = Column(Integer, default=0)
+    themes_generated = Column(Integer, default=0)
+    message = Column(Text, nullable=True)
+    summary_json = Column(Text, nullable=True)  # optional JSON blob
+    tool_calls_json = Column(Text, nullable=True)  # agent tool call log
+    started_at = Column(DateTime, default=datetime.datetime.utcnow)
+    finished_at = Column(DateTime, nullable=True)
+
+    competitor = relationship("Competitor", backref="pipeline_runs")

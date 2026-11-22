@@ -116,16 +116,40 @@ Cite all evidence with [Source - Date] format."""
         try:
             content = await self.gateway.chat(prompt)
 
-            # Build citations from insights
+            # Structured citations from evidence[] (1–3 verbatim quotes per insight)
             citations = []
             for ins in insights:
-                if ins.get("quote"):
-                    citations.append({
-                        "source": ins.get("persona", "Unknown"),
-                        "date": ins.get("source_date", "Recent"),
-                        "url": ins.get("source_url", ""),
-                        "quote": ins["quote"],
-                    })
+                evidence = ins.get("evidence") or []
+                if evidence:
+                    for ev in evidence[:3]:
+                        if not (ev.get("quote") or ins.get("text")):
+                            continue
+                        citations.append({
+                            "insight_id": ins.get("insight_id"),
+                            "chunk_ids": (
+                                [ev["chunk_id"]] if ev.get("chunk_id")
+                                else list(ins.get("chunk_ids") or [])
+                            ),
+                            "theme_id": ins.get("theme_id"),
+                            "source": ins.get("persona", "Unknown"),
+                            "date": ins.get("source_date", "Recent"),
+                            "url": ev.get("url") or ins.get("source_url", ""),
+                            "quote": ev.get("quote") or "",
+                            "claim_text": ins.get("text") or "",
+                        })
+                    continue
+                if not (ins.get("quote") or ins.get("text")):
+                    continue
+                citations.append({
+                    "insight_id": ins.get("insight_id"),
+                    "chunk_ids": list(ins.get("chunk_ids") or [])[:3],
+                    "theme_id": ins.get("theme_id"),
+                    "source": ins.get("persona", "Unknown"),
+                    "date": ins.get("source_date", "Recent"),
+                    "url": ins.get("source_url", ""),
+                    "quote": ins.get("quote") or "",
+                    "claim_text": ins.get("text") or "",
+                })
 
             return {
                 "content": content,
@@ -139,11 +163,13 @@ Cite all evidence with [Source - Date] format."""
             }
 
     def _format_evidence(self, insights: List[Dict]) -> str:
-        """Format insights as evidence for prompts."""
+        """Format insights as evidence for prompts (includes stable IDs)."""
         parts = []
         for i, ins in enumerate(insights):
+            iid = ins.get("insight_id") or f"idx:{i}"
+            cids = ",".join(ins.get("chunk_ids") or []) or "none"
             parts.append(
-                f"- Insight {i+1}: {ins.get('text', '')}\n"
+                f"- Insight {i+1} [insight_id={iid} chunk_ids={cids}]: {ins.get('text', '')}\n"
                 f"  Sentiment: {ins.get('sentiment', 'unknown')} ({ins.get('sentiment_score', 0)})\n"
                 f"  Persona: {ins.get('persona', 'unknown')}\n"
                 f"  Quote: \"{ins.get('quote', 'N/A')}\"\n"

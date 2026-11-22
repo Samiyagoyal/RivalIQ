@@ -3,6 +3,7 @@ from agents.clusterer import ClustererAgent
 from agents.writer import WriterAgent
 from agents.evaluator import EvaluatorAgent
 from agents.orchestrator import Orchestrator
+from agents.tool_agent import ToolCallingAgent
 
 __all__ = [
     "CollectorAgent",
@@ -10,4 +11,5 @@ __all__ = [
     "WriterAgent",
     "EvaluatorAgent",
     "Orchestrator",
+    "ToolCallingAgent",
 ]
