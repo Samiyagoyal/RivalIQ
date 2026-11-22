@@ -5,6 +5,9 @@ export interface Competitor {
   url: string | null;
   sector: string | null;
   description: string | null;
+  focus_area?: string | null;
+  our_angle?: string | null;
+  key_questions?: string[] | null;
   created_at: string;
   source_count: number;
   theme_count: number;
@@ -16,6 +19,9 @@ export interface CompetitorCreate {
   url?: string;
   sector?: string;
   description?: string;
+  focus_area?: string;
+  our_angle?: string;
+  key_questions?: string[];
 }
 
 // ── Sources ─────────────────────────────────────────────────
@@ -168,6 +174,9 @@ export interface IngestRequest {
   urls: string[];
   raw_texts: string[];
   source_type: string;
+  focus_area?: string;
+  our_angle?: string;
+  key_questions?: string[];
 }
 
 export interface IngestResponse {

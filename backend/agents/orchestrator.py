@@ -5,7 +5,7 @@ Pipeline: Collect → Cluster → (on action) Write → Evaluate
 """
 import json
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -22,6 +22,11 @@ from agents.collector import CollectorAgent
 from agents.clusterer import ClustererAgent
 from agents.writer import WriterAgent
 from agents.evaluator import EvaluatorAgent
+from agents.focus_scope import (
+    focus_dict_from_competitor,
+    format_focus_context,
+    rank_chunks_by_focus,
+)
 from services.pipeline_runs import start_run, finish_run
 from evals_capture import get_eval_session, assign_insight_theme_ids
 from evals_capture.session import reset_eval_session
@@ -263,27 +268,68 @@ class Orchestrator:
             db.add(source)
             await db.flush()
             try:
-                text, detected_type = await self.collector.fetch_url(url)
-                text = self.collector.redact_pii(text)
+                scrape = await self.collector.scrape_url(url)
+                text = self.collector.redact_pii(scrape.get("text") or "")
+                detected_type = scrape.get("source_type") or "web"
+                final_url = scrape.get("url") or url
+                meta = {
+                    "url": final_url,
+                    "requested_url": scrape.get("requested_url") or url,
+                    "source_type": detected_type,
+                    "raw_content": text[:10000],
+                    "scrape_method": scrape.get("scrape_method"),
+                    "quality_status": scrape.get("quality_status"),
+                    "usable_chars": scrape.get("usable_chars"),
+                    "printable_ratio": scrape.get("printable_ratio"),
+                    "http_status": scrape.get("http_status"),
+                    "error_class": scrape.get("error_class"),
+                    "url_class": scrape.get("url_class"),
+                    "shallow": scrape.get("shallow"),
+                    "dup_paragraph_ratio": scrape.get("dup_paragraph_ratio"),
+                    "unique_sentence_count": scrape.get("unique_sentence_count"),
+                    "publish_date": scrape.get("publish_date"),
+                }
+                if not scrape.get("ok") or not text.strip():
+                    source.status = "failed"
+                    source.error_message = (scrape.get("error") or "empty scrape")[:500]
+                    source.source_type = detected_type
+                    errors.append(
+                        f"URL {url}: {scrape.get('error') or scrape.get('quality_status') or 'failed'}"
+                    )
+                    sources_payload.append({**meta, "raw_content": text[:10000]})
+                    continue
+
                 source.raw_content = text[:10000]
                 source.source_type = detected_type
+                source.url = final_url
                 source.status = "done"
                 structured = self.collector.build_structured_chunks(
-                    text, source_url=url, run_id=run_id, start_index=chunk_index, fetched_at=fetched_at
+                    text,
+                    source_url=final_url,
+                    run_id=run_id,
+                    start_index=chunk_index,
+                    fetched_at=fetched_at,
                 )
                 chunk_index += len(structured)
                 for ch in structured:
                     ch["db_source_id"] = source.id
                 all_chunks.extend(structured)
-                sources_payload.append({
-                    "url": url, "source_type": detected_type, "raw_content": text[:10000],
-                })
+                sources_payload.append(meta)
                 first_source_id = first_source_id or source.id
                 sources_created += 1
             except Exception as e:
                 source.status = "failed"
                 source.error_message = str(e)[:500]
                 errors.append(f"URL {url}: {str(e)[:200]}")
+                sources_payload.append({
+                    "url": url,
+                    "source_type": "web",
+                    "raw_content": "",
+                    "scrape_method": None,
+                    "quality_status": "failed",
+                    "error_class": "failed",
+                    "error": str(e)[:200],
+                })
                 logger.error(f"Failed to fetch {url}: {e}")
 
         for raw in raw_texts:
@@ -345,12 +391,13 @@ class Orchestrator:
                 f"content_gate flagged run={run_id}: {gate.get('reason')} "
                 f"(usable={gate['n_usable_chunks']}/{gate['n_input_chunks']})"
             )
+            reason = gate.get("reason") or "no usable chunks"
             return {
                 "insights": [],
                 "themes": [],
                 "chunk_ids": chunk_ids,
                 "content_flagged": True,
-                "content_flag_reason": gate.get("reason") or "no usable chunks",
+                "content_flag_reason": f"insufficient source content: {reason}",
                 "content_gate": gate,
             }
 
@@ -393,6 +440,49 @@ class Orchestrator:
             "thin_input_caps": cap_stats,
         }
 
+    def _resolve_and_persist_focus(
+        self,
+        comp: Competitor,
+        *,
+        focus_area: Optional[str] = None,
+        our_angle: Optional[str] = None,
+        key_questions: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Merge request focus with stored competitor fields; persist when request sends any."""
+        stored = focus_dict_from_competitor(comp)
+        fa = (focus_area or "").strip() or stored.get("focus_area") or None
+        if our_angle is not None:
+            oa = (our_angle or "").strip() or None
+        else:
+            oa = stored.get("our_angle") or None
+        if key_questions is not None:
+            kq = [str(q).strip() for q in key_questions if str(q).strip()]
+        else:
+            kq = list(stored.get("key_questions") or [])
+
+        if focus_area is not None or our_angle is not None or key_questions is not None:
+            if fa:
+                comp.focus_area = fa
+            if our_angle is not None:
+                comp.our_angle = oa
+            if key_questions is not None:
+                comp.key_questions = json.dumps(kq) if kq else None
+
+        return {"focus_area": fa, "our_angle": oa, "key_questions": kq}
+
+    @staticmethod
+    def _apply_focus_rank(
+        chunks: List[Dict[str, Any]],
+        focus: Dict[str, Any],
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        ranked, stats = rank_chunks_by_focus(
+            chunks,
+            focus.get("focus_area"),
+            our_angle=focus.get("our_angle"),
+            key_questions=focus.get("key_questions") or [],
+        )
+        return ranked, stats
+
     # ── Full Ingestion Pipeline ──────────────────────────────
     async def ingest_sources(
         self,
@@ -401,15 +491,26 @@ class Orchestrator:
         urls: List[str],
         raw_texts: List[str],
         source_type: str = "manual",
+        focus_area: Optional[str] = None,
+        our_angle: Optional[str] = None,
+        key_questions: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Run full pipeline: fetch URLs / process raw text → extract insights → cluster themes.
         Uses fixtures when USE_FIXTURES=1; tool-calling agent when USE_TOOL_AGENT=1.
         Eval: RIVALIQ_CAPTURE / RIVALIQ_REPLAY via stage boundary (evals/fixtures/).
+        Stage 2: optional focus_area soft-ranks chunks before clustering.
         """
         comp = await db.get(Competitor, competitor_id)
         if not comp:
             return {"status": "error", "message": f"Competitor {competitor_id} not found"}
+
+        focus = self._resolve_and_persist_focus(
+            comp,
+            focus_area=focus_area,
+            our_angle=our_angle,
+            key_questions=key_questions,
+        )
 
         if USE_FIXTURES and not _rivaliq_replay_id():
             return await self._ingest_from_fixture(db, competitor_id)
@@ -425,6 +526,7 @@ class Orchestrator:
                     "url": comp.url,
                     "sector": comp.sector,
                     "description": comp.description,
+                    **focus,
                 },
                 extra_meta={"urls": urls, "raw_text_count": len(raw_texts)},
             )
@@ -439,6 +541,9 @@ class Orchestrator:
                 "urls": urls,
                 "raw_texts": raw_texts,
                 "source_type": source_type,
+                "focus_area": focus.get("focus_area"),
+                "our_angle": focus.get("our_angle"),
+                "key_questions": focus.get("key_questions") or [],
             })
 
         # Eval capture/replay always uses scripted stages (USE_TOOL_AGENT forced off in config)
@@ -505,6 +610,12 @@ class Orchestrator:
                         "eval_run_id": eval_sess.run_id,
                     }
 
+                ranked_chunks, focus_rank = self._apply_focus_rank(
+                    collector_out["chunks"], focus
+                )
+                collector_out["chunks"] = ranked_chunks
+                collector_out["focus_rank"] = focus_rank
+
                 cluster_out = await eval_sess.run_stage(
                     "insights",
                     lambda: self._clusterer_stage(
@@ -521,18 +632,25 @@ class Orchestrator:
                     cluster_out.get("themes") or [],
                     (collector_out["chunks"][0]["source_url"] if collector_out["chunks"] else None),
                 )
-                errors = collector_out.get("errors") or []
+                errors = list(collector_out.get("errors") or [])
                 content_flagged = bool(cluster_out.get("content_flagged"))
                 if content_flagged:
-                    errors.append(
+                    reason = (
                         cluster_out.get("content_flag_reason")
-                        or "content gate flagged thin/unusable scrape"
+                        or "insufficient source content"
                     )
+                    if "insufficient source content" not in reason.lower():
+                        reason = f"insufficient source content: {reason}"
+                    errors.append(reason)
                 status = "warning" if content_flagged else "success"
                 msg = (
                     f"Eval {'replay' if eval_sess.is_replay else 'capture'} "
                     f"run_id={eval_sess.run_id}. "
-                    + (f"Errors: {'; '.join(errors)}" if errors else "OK")
+                    + (
+                        "insufficient source content"
+                        if content_flagged and not (cluster_out.get("insights") or [])
+                        else (f"Errors: {'; '.join(errors)}" if errors else "OK")
+                    )
                 )
                 await finish_run(
                     db, pipe_run, status=status, message=msg,
@@ -544,6 +662,8 @@ class Orchestrator:
                         "mode": mode,
                         "content_flagged": content_flagged,
                         "citation_stats": cluster_out.get("citation_stats"),
+                        "focus_rank": focus_rank,
+                        "focus_area": focus.get("focus_area"),
                     },
                 )
                 await db.commit()
@@ -557,6 +677,7 @@ class Orchestrator:
                     "eval_run_id": eval_sess.run_id,
                     "mode": mode,
                     "content_flagged": content_flagged,
+                    "focus_rank": focus_rank,
                 }
             except Exception as e:
                 logger.exception("Eval ingest failed")
@@ -656,108 +777,93 @@ class Orchestrator:
                     db, run_type="ingest", competitor_id=competitor_id, mode="live"
                 )
 
-        all_chunks = []
-        sources_created = 0
-        errors = []
-
-        # Process URLs
-        for url in urls:
-            source = Source(
-                competitor_id=competitor_id,
-                url=url,
-                source_type=source_type if source_type != "manual" else "web",
-                status="processing",
-            )
-            db.add(source)
-            await db.flush()
-
-            try:
-                text, detected_type = await self.collector.fetch_url(url)
-                text = self.collector.redact_pii(text)
-                source.raw_content = text[:10000]  # Limit stored content
-                source.source_type = detected_type
-                source.status = "done"
-                chunks = self.collector.chunk_text(text)
-                all_chunks.extend([(chunk, url, source.id) for chunk in chunks])
-                sources_created += 1
-            except Exception as e:
-                source.status = "failed"
-                source.error_message = str(e)[:500]
-                errors.append(f"URL {url}: {str(e)[:200]}")
-                logger.error(f"Failed to fetch {url}: {e}")
-
-        # Process raw texts
-        for raw in raw_texts:
-            source = Source(
-                competitor_id=competitor_id,
-                source_type="manual",
-                status="processing",
-            )
-            db.add(source)
-            await db.flush()
-
-            try:
-                text, stype = self.collector.parse_raw_text(raw)
-                text = self.collector.redact_pii(text)
-                source.raw_content = text[:10000]
-                source.status = "done"
-                chunks = self.collector.chunk_text(text)
-                all_chunks.extend([(chunk, "manual", source.id) for chunk in chunks])
-                sources_created += 1
-            except Exception as e:
-                source.status = "failed"
-                source.error_message = str(e)[:500]
-                errors.append(f"Raw text: {str(e)[:200]}")
-
+        # Scripted live path — same Stage 1 collector + content gate as eval capture
+        run_id = f"live_{competitor_id}_{pipe_run.id}"
+        collector_out = await self._collector_stage(
+            urls=urls,
+            raw_texts=raw_texts,
+            source_type=source_type,
+            competitor_id=competitor_id,
+            db=db,
+            run_id=run_id,
+        )
         await db.commit()
 
-        if not all_chunks:
-            result = {
-                "status": "error" if errors else "warning",
-                "sources_created": sources_created,
-                "insights_extracted": 0,
-                "themes_generated": 0,
-                "message": "; ".join(errors) if errors else "No content to process",
-                "pipeline_run_id": pipe_run.id,
-            }
+        if not collector_out.get("chunks"):
+            msg = (
+                "; ".join(collector_out.get("errors") or [])
+                or "insufficient source content"
+            )
             await finish_run(
-                db, pipe_run, status=result["status"], message=result["message"],
-                sources_created=sources_created, export=False,
+                db, pipe_run, status="error", message=msg,
+                sources_created=collector_out.get("sources_created", 0), export=False,
             )
             await db.commit()
-            return result
+            return {
+                "status": "error",
+                "sources_created": collector_out.get("sources_created", 0),
+                "insights_extracted": 0,
+                "themes_generated": 0,
+                "message": msg,
+                "pipeline_run_id": pipe_run.id,
+                "mode": "live",
+                "content_flagged": True,
+            }
 
-        chunk_texts = [c[0] for c in all_chunks]
-        source_urls = [c[1] for c in all_chunks]
-        source_ids = [c[2] for c in all_chunks]
-        combined_text = "\n\n---\n\n".join(chunk_texts[:10])
-        primary_url = source_urls[0] if source_urls else "unknown"
-
-        raw_insights = await self.clusterer.extract_insights(
-            [combined_text], primary_url, comp.name
+        ranked_chunks, focus_rank = self._apply_focus_rank(
+            collector_out["chunks"], focus
         )
-        raw_themes = await self.clusterer.cluster_into_themes(raw_insights, comp.name)
+        collector_out["chunks"] = ranked_chunks
+
+        cluster_out = await self._clusterer_stage(
+            chunks=collector_out["chunks"],
+            competitor_name=comp.name,
+            run_id=run_id,
+        )
         insight_objects, themes_created = await self._persist_insights_and_themes(
-            db, competitor_id, source_ids[0], raw_insights, raw_themes, primary_url
+            db,
+            competitor_id,
+            collector_out["first_source_id"],
+            cluster_out.get("insights") or [],
+            cluster_out.get("themes") or [],
+            (collector_out["chunks"][0]["source_url"] if collector_out["chunks"] else None),
         )
+        content_flagged = bool(cluster_out.get("content_flagged"))
+        errors = list(collector_out.get("errors") or [])
+        if content_flagged:
+            reason = cluster_out.get("content_flag_reason") or "insufficient source content"
+            if "insufficient source content" not in reason.lower():
+                reason = f"insufficient source content: {reason}"
+            errors.append(reason)
+            msg = reason
+            status = "warning"
+        else:
+            msg = f"Pipeline complete. {'; '.join(errors)}" if errors else "Pipeline complete."
+            status = "success"
 
-        msg = f"Pipeline complete. {'; '.join(errors)}" if errors else "Pipeline complete."
         await finish_run(
-            db, pipe_run, status="success", message=msg,
-            sources_created=sources_created,
+            db, pipe_run, status=status, message=msg,
+            sources_created=collector_out.get("sources_created", 0),
             insights_extracted=len(insight_objects),
             themes_generated=themes_created,
+            summary={
+                "content_flagged": content_flagged,
+                "focus_rank": focus_rank,
+                "focus_area": focus.get("focus_area"),
+            },
         )
         await db.commit()
 
         return {
-            "status": "success",
-            "sources_created": sources_created,
+            "status": status,
+            "sources_created": collector_out.get("sources_created", 0),
             "insights_extracted": len(insight_objects),
             "themes_generated": themes_created,
             "message": msg,
             "pipeline_run_id": pipe_run.id,
             "mode": "live",
+            "content_flagged": content_flagged,
+            "focus_rank": focus_rank,
         }
 
     # ── PDF Ingestion Pipeline ─────────────────────────────────
@@ -867,10 +973,14 @@ class Orchestrator:
         self,
         db: AsyncSession,
         competitor_id: int,
+        focus_area: Optional[str] = None,
+        our_angle: Optional[str] = None,
+        key_questions: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Auto-research a competitor: search the web, fetch top results,
         extract insights, cluster into themes.
+        Uses name + sector + description + optional focus for URL discovery.
         """
         comp = await db.get(Competitor, competitor_id)
         if not comp:
@@ -881,14 +991,26 @@ class Orchestrator:
             result["message"] = f"[research/fixture] {result.get('message', '')}"
             return result
 
+        focus = self._resolve_and_persist_focus(
+            comp,
+            focus_area=focus_area,
+            our_angle=our_angle,
+            key_questions=key_questions,
+        )
+
         pipe_run = await start_run(
             db, run_type="research", competitor_id=competitor_id, mode="live"
         )
 
-        # Step 1: Search the internet
+        # Step 1: Search the internet (pass full company context)
         try:
             search_results = await self.collector.research_competitor(
-                comp.name, comp.sector or ""
+                comp.name,
+                comp.sector or "",
+                description=comp.description or "",
+                focus_area=focus.get("focus_area") or "",
+                our_angle=focus.get("our_angle") or "",
+                key_questions=focus.get("key_questions") or [],
             )
         except Exception as e:
             msg = f"Web research failed: {str(e)[:300]}"
@@ -982,9 +1104,14 @@ class Orchestrator:
                 "pipeline_run_id": pipe_run.id,
             }
 
-        # Step 3: Extract insights
-        chunk_texts = [c[0] for c in all_chunks]
-        source_ids = [c[2] for c in all_chunks]
+        # Step 3: Soft-rank by focus (dict chunks), then extract insights
+        chunk_dicts = [
+            {"text": text, "source_url": url, "source_id": sid}
+            for text, url, sid in all_chunks
+        ]
+        ranked_chunks, focus_rank = self._apply_focus_rank(chunk_dicts, focus)
+        chunk_texts = [c["text"] for c in ranked_chunks]
+        source_ids = [c["source_id"] for c in ranked_chunks]
         combined_text = "\n\n---\n\n".join(chunk_texts[:10])
 
         raw_insights = await self.clusterer.extract_insights(
@@ -996,10 +1123,16 @@ class Orchestrator:
         )
 
         search_count = len(search_results)
+        focus_label = focus.get("focus_area") or "general"
         msg = (
-            f"Researched '{comp.name}': {search_count} search results found, "
+            f"Researched '{comp.name}' (focus: {focus_label}): {search_count} search results found, "
             f"{sources_created} sources fetched, "
             f"{len(insight_objects)} insights extracted."
+            + (
+                f" Focus-ranked {focus_rank.get('n_out', len(ranked_chunks))}/{focus_rank.get('n_in', 0)} chunks."
+                if focus_rank.get("applied")
+                else ""
+            )
             + (f" Errors: {'; '.join(errors)}" if errors else "")
         )
         await finish_run(
@@ -1076,9 +1209,16 @@ class Orchestrator:
             }
             insights_list.append(item)
 
-        # Get competitor name
+        # Get competitor name + Stage 2 focus for writer context
         comp = await db.get(Competitor, competitor_id)
         comp_name = comp.name if comp else "Unknown"
+        focus = focus_dict_from_competitor(comp) if comp else {}
+        focus_context = format_focus_context(
+            company=comp_name,
+            focus_area=focus.get("focus_area"),
+            our_angle=focus.get("our_angle"),
+            key_questions=focus.get("key_questions") or [],
+        )
 
         # Auto-generate title if not provided
         if not title:
@@ -1210,7 +1350,11 @@ class Orchestrator:
             if eval_sess.capture or eval_sess.is_replay:
                 async def _write():
                     return await self.writer.generate_artifact(
-                        action_type, theme_dict, insights_list, comp_name
+                        action_type,
+                        theme_dict,
+                        insights_list,
+                        comp_name,
+                        focus_context=focus_context,
                     )
 
                 artifact_result = await eval_sess.run_stage("artifact", _write)
@@ -1253,7 +1397,11 @@ class Orchestrator:
                     })
             else:
                 artifact_result = await self.writer.generate_artifact(
-                    action_type, theme_dict, insights_list, comp_name
+                    action_type,
+                    theme_dict,
+                    insights_list,
+                    comp_name,
+                    focus_context=focus_context,
                 )
                 eval_result = await self.evaluator.evaluate_artifact(
                     artifact_result["content"],
@@ -1372,8 +1520,15 @@ class Orchestrator:
             for i in insights
         ]
 
+        focus = focus_dict_from_competitor(comp)
+        focus_context = format_focus_context(
+            company=comp.name,
+            focus_area=focus.get("focus_area"),
+            our_angle=focus.get("our_angle"),
+            key_questions=focus.get("key_questions") or [],
+        )
         report_content = await self.writer.generate_snapshot_report(
-            comp.name, themes_list, insights_list
+            comp.name, themes_list, insights_list, focus_context=focus_context
         )
         await finish_run(
             db, pipe_run, status="success",

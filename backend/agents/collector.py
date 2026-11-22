@@ -1,21 +1,38 @@
 """
 Collector Agent – fetches and parses public web sources, PDFs, and internet research.
-Routes LLM calls through the model gateway (Anthropic or Gemini).
+
+Stage 1 scrape chain (same URL, no hub follow):
+  httpx → Trafilatura (BS4 fallback) → quality gate → Firecrawl if thin → gate again
 """
 import io
 import json
 import re
 import logging
 import urllib.parse
-from typing import List, Dict, Tuple
+from typing import Any, List, Dict, Optional, Tuple
 
 import httpx
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
 
 from integrations.model_gateway import get_model_gateway
+from config import STATIC_MIN_CHARS, USE_FIRECRAWL
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_fetch_url(url: str) -> str:
+    """Rewrite www/new Reddit to old.reddit.com for more scrapable HTML."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.netloc or "").lower()
+        if host in ("www.reddit.com", "reddit.com", "new.reddit.com"):
+            return urllib.parse.urlunparse(
+                parsed._replace(netloc="old.reddit.com")
+            )
+    except Exception:
+        pass
+    return url
 
 # ── URL type detection ───────────────────────────────────────
 SOURCE_PATTERNS = {
@@ -69,7 +86,40 @@ class CollectorAgent:
 
     async def fetch_url(self, url: str) -> Tuple[str, str]:
         """Fetch a URL and return (text_content, source_type). Handles HTML and PDF."""
-        source_type = detect_source_type(url)
+        result = await self.scrape_url(url)
+        if not result.get("ok") or not (result.get("text") or "").strip():
+            err = result.get("error") or "No meaningful content extracted"
+            raise ValueError(f"{err} ({url})")
+        return result["text"], result.get("source_type") or detect_source_type(url)
+
+    async def scrape_url(self, url: str) -> Dict[str, Any]:
+        """
+        Stage 1 scrape chain for a single URL (no hub follow).
+
+        Returns dict with text, source_type, scrape_method, quality_status,
+        usable_chars, printable_ratio, http_status, error_class, url, ok.
+        """
+        from agents.content_gate import assess_source_text
+
+        fetch_url = normalize_fetch_url(url)
+        source_type = detect_source_type(fetch_url)
+        base: Dict[str, Any] = {
+            "url": fetch_url,
+            "requested_url": url,
+            "source_type": source_type,
+            "ok": False,
+            "text": "",
+            "scrape_method": None,
+            "quality_status": "failed",
+            "usable_chars": 0,
+            "printable_ratio": 0.0,
+            "http_status": None,
+            "error_class": None,
+            "error": None,
+            "publish_date": None,
+        }
+
+        html: Optional[str] = None
         try:
             async with httpx.AsyncClient(
                 timeout=30.0,
@@ -77,31 +127,150 @@ class CollectorAgent:
                 headers=self.HEADERS,
                 http2=False,
             ) as client:
-                resp = await client.get(url)
+                resp = await client.get(fetch_url)
+                base["http_status"] = resp.status_code
                 resp.raise_for_status()
-
                 content_type = resp.headers.get("content-type", "").lower()
 
-                # Handle PDF URLs
-                if "application/pdf" in content_type or url.lower().endswith(".pdf"):
-                    text, stype = self.extract_pdf(resp.content, filename=url.split("/")[-1] or "remote.pdf")
-                    if not text or len(text.strip()) < 50:
-                        raise ValueError(f"No meaningful content extracted from PDF at {url}")
-                    return text, stype
+                if "application/pdf" in content_type or fetch_url.lower().endswith(".pdf"):
+                    text, stype = self.extract_pdf(
+                        resp.content, filename=fetch_url.split("/")[-1] or "remote.pdf"
+                    )
+                    base["source_type"] = stype
+                    base["scrape_method"] = "pypdf"
+                    return self._finalize_scrape(base, text, fetch_url)
+
+                if "text/html" not in content_type and "application/xhtml" not in content_type:
+                    # still try as HTML if body looks like it
+                    if not resp.text or "<html" not in resp.text[:500].lower():
+                        base["error_class"] = "non_html"
+                        base["error"] = f"Unsupported content-type: {content_type}"
+                        return base
 
                 html = resp.text
 
         except httpx.HTTPStatusError as e:
-            logger.error(f"HTTP error fetching {url}: {e.response.status_code}")
-            raise ValueError(f"HTTP {e.response.status_code} fetching {url}")
+            code = e.response.status_code if e.response is not None else None
+            base["http_status"] = code
+            base["error_class"] = "403" if code == 403 else "failed"
+            base["error"] = f"HTTP {code} fetching {fetch_url}"
+            logger.error(base["error"])
+            # Fall through to Firecrawl if enabled
+            html = None
         except httpx.RequestError as e:
-            logger.error(f"Request error fetching {url}: {e}")
-            raise ValueError(f"Could not reach {url}: {str(e)}")
+            base["error_class"] = "timeout" if "timeout" in str(e).lower() else "failed"
+            base["error"] = f"Could not reach {fetch_url}: {e}"
+            logger.error(base["error"])
+            html = None
+
+        text = ""
+        method = "bs4"
+        if html:
+            text, method = self._extract_html(html, source_type, fetch_url)
+            base["scrape_method"] = method
+            quality = assess_source_text(text, fetch_url)
+            base.update({
+                k: quality[k]
+                for k in (
+                    "quality_status",
+                    "usable_chars",
+                    "printable_ratio",
+                    "error_class",
+                    "url_class",
+                    "dup_paragraph_ratio",
+                    "unique_sentence_count",
+                    "shallow",
+                    "needs_firecrawl",
+                )
+                if k in quality
+            })
+            if quality.get("gate_ok") and not quality.get("needs_firecrawl"):
+                return self._finalize_scrape(base, text, fetch_url)
+            # thin/shallow/short → try Firecrawl before giving up
+            if not USE_FIRECRAWL:
+                return self._finalize_scrape(base, text, fetch_url)
+
+        if USE_FIRECRAWL and (
+            not text
+            or len(text.strip()) < STATIC_MIN_CHARS
+            or base.get("needs_firecrawl")
+            or base.get("error_class") in ("403", "failed", "timeout", "non_html")
+        ):
+            from integrations.firecrawl_client import firecrawl_scrape
+
+            fc = await firecrawl_scrape(fetch_url)
+            if fc.get("ok") and fc.get("text"):
+                base["scrape_method"] = "firecrawl"
+                if fc.get("http_status"):
+                    base["http_status"] = fc["http_status"]
+                meta = fc.get("metadata") or {}
+                pub = meta.get("publishedTime") or meta.get("publication_date")
+                if pub:
+                    base["publish_date"] = str(pub)[:64]
+                return self._finalize_scrape(base, fc["text"], fetch_url)
+            if not text:
+                base["error"] = fc.get("error") or base.get("error") or "Firecrawl failed"
+                base["error_class"] = fc.get("error_class") or base.get("error_class") or "empty"
+                return base
+
+        return self._finalize_scrape(base, text, fetch_url)
+
+    def _finalize_scrape(
+        self, base: Dict[str, Any], text: str, url: str
+    ) -> Dict[str, Any]:
+        from agents.content_gate import assess_source_text
+
+        text = (text or "").strip()
+        quality = assess_source_text(text, url)
+        base["text"] = text
+        base["ok"] = quality.get("gate_ok", False) or (
+            quality.get("quality_status") in ("usable",) and bool(text)
+        )
+        # Allow thin/shallow text through to storage so gates can flag honestly;
+        # orchestrator refuses confident artifacts via assess_content.
+        if text and len(text) >= 20:
+            base["ok"] = True
+        base["quality_status"] = quality.get("quality_status")
+        base["usable_chars"] = quality.get("usable_chars", 0)
+        base["printable_ratio"] = quality.get("printable_ratio", 0.0)
+        base["url_class"] = quality.get("url_class")
+        base["dup_paragraph_ratio"] = quality.get("dup_paragraph_ratio")
+        base["unique_sentence_count"] = quality.get("unique_sentence_count")
+        base["shallow"] = quality.get("shallow")
+        if quality.get("error_class") and not base.get("error_class"):
+            base["error_class"] = quality.get("error_class")
+        if not text:
+            base["ok"] = False
+            base["error"] = base.get("error") or "No meaningful content extracted"
+            base["error_class"] = base.get("error_class") or "empty"
+        return base
+
+    def _extract_html(
+        self, html: str, source_type: str, url: str
+    ) -> Tuple[str, str]:
+        """Trafilatura first for generic pages; site-specific BS4 for reddit/reviews."""
+        if source_type in ("reddit", "g2", "capterra", "trustpilot"):
+            text = self._extract_text(html, source_type)
+            return text, "bs4"
+
+        # Trafilatura main-text
+        try:
+            import trafilatura
+
+            extracted = trafilatura.extract(
+                html,
+                url=url,
+                include_comments=False,
+                include_tables=True,
+                favor_recall=False,
+            )
+            if extracted and len(extracted.strip()) >= 50:
+                return extracted.strip(), "static_trafilatura"
+        except Exception as e:
+            logger.debug(f"trafilatura failed for {url}: {e}")
 
         text = self._extract_text(html, source_type)
-        if not text or len(text.strip()) < 50:
-            raise ValueError(f"No meaningful content extracted from {url}")
-        return text, source_type
+        return text, "bs4"
 
     # ── HTML Text Extraction ─────────────────────────────────
 
@@ -277,13 +446,22 @@ class CollectorAgent:
     # ── Internet Research ────────────────────────────────────
 
     async def research_competitor(
-        self, competitor_name: str, sector: str = "", num_results: int = 8
+        self,
+        competitor_name: str,
+        sector: str = "",
+        num_results: int = 8,
+        *,
+        description: str = "",
+        focus_area: str = "",
+        our_angle: str = "",
+        key_questions: Optional[List[str]] = None,
     ) -> List[Dict[str, str]]:
         """
         Research a competitor by:
-        1. Asking Claude for specific, publicly accessible URLs about this company
+        1. Asking the LLM for specific, publicly accessible URLs about this company
         2. Constructing known review/comparison page URLs
         Returns a list of {title, url, snippet} results.
+        Uses sector / description / focus to keep discovery on-topic.
         """
         results = []
         seen_urls = set()
@@ -295,18 +473,27 @@ class CollectorAgent:
                 seen_urls.add(entry["url"])
                 results.append(entry)
 
-        # Strategy 2: Ask Claude for high-value research URLs
+        # Strategy 2: Ask LLM for high-value research URLs (with company context)
         try:
-            ai_urls = await self._ask_claude_for_urls(competitor_name, sector)
+            ai_urls = await self._ask_claude_for_urls(
+                competitor_name,
+                sector,
+                description=description,
+                focus_area=focus_area,
+                our_angle=our_angle,
+                key_questions=key_questions or [],
+            )
             for entry in ai_urls:
                 if entry["url"] not in seen_urls:
                     seen_urls.add(entry["url"])
                     results.append(entry)
         except Exception as e:
-            logger.warning(f"Claude URL discovery failed: {e}")
+            logger.warning(f"LLM URL discovery failed: {e}")
 
         logger.info(
-            f"Research for '{competitor_name}': {len(results)} candidate URLs generated"
+            f"Research for '{competitor_name}' "
+            f"(sector={sector or '-'}, focus={focus_area or '-'}): "
+            f"{len(results)} candidate URLs generated"
         )
         return results[:num_results]
 
@@ -353,11 +540,37 @@ class CollectorAgent:
 
         return entries
 
-    async def _ask_claude_for_urls(self, name: str, sector: str) -> List[Dict[str, str]]:
+    async def _ask_claude_for_urls(
+        self,
+        name: str,
+        sector: str,
+        *,
+        description: str = "",
+        focus_area: str = "",
+        our_angle: str = "",
+        key_questions: Optional[List[str]] = None,
+    ) -> List[Dict[str, str]]:
         """Ask LLM to suggest specific, publicly accessible URLs."""
         gateway = get_model_gateway()
 
-        prompt = f"""I need to research the company "{name}" (sector: {sector or 'unknown'}) for competitive intelligence.
+        context_bits = []
+        if sector:
+            context_bits.append(f"Sector/industry: {sector}")
+        if description:
+            context_bits.append(f"Company context: {description}")
+        if focus_area:
+            context_bits.append(f"Research focus (prioritize URLs relevant to this): {focus_area}")
+        if our_angle:
+            context_bits.append(f"Our competitive angle: {our_angle}")
+        if key_questions:
+            context_bits.append(
+                "Key questions to answer:\n- " + "\n- ".join(key_questions[:8])
+            )
+        context_block = "\n".join(context_bits) if context_bits else "No extra context provided."
+
+        prompt = f"""I need to research the company "{name}" for competitive intelligence.
+
+{context_block}
 
 Suggest 6-8 specific, real, publicly accessible URLs where I can find:
 - Customer reviews, complaints, and feedback
@@ -365,6 +578,8 @@ Suggest 6-8 specific, real, publicly accessible URLs where I can find:
 - Pricing information and criticism
 - Recent news about problems or changes
 - Technical documentation or status pages
+
+Bias URLs toward the research focus and sector above. Do NOT suggest unrelated products that merely share a similar brand name.
 
 For each URL, provide:
 - "title": brief description

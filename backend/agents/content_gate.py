@@ -1,12 +1,15 @@
 """
 Content quality gate — refuse confident artifacts on thin/unusable scrapes.
 Also caps theme/insight volume on thin inputs (Level-1 taxonomy).
+Stage 1: shallow heuristics for hub/PDP chrome that passes the 400-char floor.
 Thresholds live in config (aligned with evals/tests/checks.py Level-1).
 """
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from config import (
     MIN_CHUNK_CHARS,
@@ -17,9 +20,30 @@ from config import (
     MODERATELY_THIN_CHARS,
     MODERATELY_THIN_MAX_THEMES,
     MODERATELY_THIN_MAX_INSIGHTS,
+    SHALLOW_MIN_CHARS,
+    MIN_UNIQUE_SENTENCES,
+    MAX_DUP_PARAGRAPH_RATIO,
+    STATIC_MIN_CHARS,
 )
 
 logger = logging.getLogger(__name__)
+
+_SENTENCE_SPLIT = re.compile(r"[.!?\n]+")
+_PDP_PATH = re.compile(
+    r"/(buy|store|cart|checkout|sku|product|p/|dp/|shop)(/|$)",
+    re.I,
+)
+_HUB_PATH = re.compile(
+    r"/(news-archive|magazine|press|media|blog/?$|news/?$|articles/?$)",
+    re.I,
+)
+_SHELL_PHRASES = (
+    "visit the respective",
+    "news archive dating back",
+    "quick links",
+    "cookie policy",
+    "accept all cookies",
+)
 
 
 def printable_ratio(text: str) -> float:
@@ -27,6 +51,129 @@ def printable_ratio(text: str) -> float:
         return 0.0
     ok = sum(1 for c in text if c.isprintable() or c.isspace())
     return ok / len(text)
+
+
+def classify_url(url: Optional[str]) -> str:
+    if not url or url == "manual":
+        return "other"
+    u = url.lower()
+    if "reddit.com" in u:
+        return "reddit"
+    path = urlparse(url).path or ""
+    if _PDP_PATH.search(path) or "/store" in path:
+        return "pdp_store"
+    if _HUB_PATH.search(path):
+        return "hub"
+    return "article" if path.count("/") >= 2 and len(path) > 8 else "other"
+
+
+def dup_paragraph_ratio(text: str) -> float:
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if len(p.strip()) >= 40]
+    if len(paras) < 2:
+        # also check line-level dups for chrome
+        lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 30]
+        if len(lines) < 2:
+            return 0.0
+        seen = set()
+        dups = 0
+        for ln in lines:
+            key = ln.lower()
+            if key in seen:
+                dups += 1
+            else:
+                seen.add(key)
+        return dups / len(lines) if lines else 0.0
+    seen = set()
+    dups = 0
+    for p in paras:
+        key = p.lower()
+        if key in seen:
+            dups += 1
+        else:
+            seen.add(key)
+    return dups / len(paras)
+
+
+def unique_sentence_count(text: str) -> int:
+    parts = [s.strip() for s in _SENTENCE_SPLIT.split(text) if len(s.strip()) >= 20]
+    return len(set(p.lower() for p in parts))
+
+
+def is_shallow_text(text: str, url: Optional[str] = None) -> Tuple[bool, Dict[str, Any]]:
+    """
+    Detect printable-but-useless chrome (hub shells, PDPs, duplicated nav).
+    Returns (is_shallow, metrics).
+    """
+    chars = len((text or "").strip())
+    url_class = classify_url(url)
+    dup = dup_paragraph_ratio(text or "")
+    uniq = unique_sentence_count(text or "")
+    lower = (text or "").lower()
+    shell_hit = any(p in lower for p in _SHELL_PHRASES)
+
+    reasons: List[str] = []
+    shallow = False
+
+    if url_class in ("pdp_store", "hub") and chars < SHALLOW_MIN_CHARS:
+        shallow = True
+        reasons.append(f"url_class={url_class} chars={chars}<{SHALLOW_MIN_CHARS}")
+    if dup >= MAX_DUP_PARAGRAPH_RATIO and chars < SHALLOW_MIN_CHARS * 2:
+        shallow = True
+        reasons.append(f"dup_paragraph_ratio={dup:.2f}")
+    if uniq < MIN_UNIQUE_SENTENCES and chars < SHALLOW_MIN_CHARS:
+        shallow = True
+        reasons.append(f"unique_sentences={uniq}<{MIN_UNIQUE_SENTENCES}")
+    if shell_hit and chars < SHALLOW_MIN_CHARS:
+        shallow = True
+        reasons.append("shell_phrase")
+
+    metrics = {
+        "url_class": url_class,
+        "usable_chars": chars,
+        "dup_paragraph_ratio": round(dup, 3),
+        "unique_sentence_count": uniq,
+        "shallow": shallow,
+        "shallow_reasons": reasons,
+        "needs_firecrawl": chars < STATIC_MIN_CHARS or shallow,
+    }
+    return shallow, metrics
+
+
+def assess_source_text(text: str, url: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Per-source quality status for Stage 1 scrape chain.
+    quality_status: usable | thin | shallow | failed
+    """
+    cleaned = (text or "").strip()
+    ratio = printable_ratio(cleaned)
+    chars = len(cleaned)
+    shallow, metrics = is_shallow_text(cleaned, url)
+
+    if not cleaned or chars < MIN_CHUNK_CHARS:
+        status = "failed" if not cleaned else "thin"
+        error_class = "empty" if not cleaned else "tiny"
+    elif ratio < MIN_PRINTABLE_RATIO:
+        status = "failed"
+        error_class = "non_printable"
+    elif chars < SEVERELY_THIN_CHARS:
+        status = "thin"
+        error_class = None
+    elif shallow:
+        status = "shallow"
+        error_class = "shallow"
+    else:
+        status = "usable"
+        error_class = None
+
+    return {
+        "quality_status": status,
+        "usable_chars": chars,
+        "printable_ratio": round(ratio, 3),
+        "error_class": error_class,
+        **metrics,
+        "shallow": status == "shallow" or shallow,
+        "gate_ok": status == "usable",
+    }
 
 
 def filter_usable_chunks(
@@ -66,7 +213,16 @@ def assess_content(chunks: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
     usable, drops = filter_usable_chunks(chunks)
     total_chars = sum(len((c.get("text") or "")) for c in usable)
-    flagged = (not usable) or (total_chars < SEVERELY_THIN_CHARS)
+
+    # Aggregate shallow: if most chars come from shallow-classified source text
+    joined = "\n\n".join(c.get("text") or "" for c in usable)
+    urls = {c.get("source_url") for c in usable if c.get("source_url")}
+    url = next(iter(urls), None) if len(urls) == 1 else None
+    shallow, shallow_metrics = is_shallow_text(joined, url)
+
+    flagged = (not usable) or (total_chars < SEVERELY_THIN_CHARS) or (
+        shallow and total_chars < SHALLOW_MIN_CHARS
+    )
     reason = None
     if not usable:
         reason = "no usable chunks after min-length/printable gate"
@@ -74,6 +230,12 @@ def assess_content(chunks: List[Dict[str, Any]]) -> Dict[str, Any]:
         reason = (
             f"severely thin content ({total_chars} < {SEVERELY_THIN_CHARS} chars)"
         )
+    elif shallow and total_chars < SHALLOW_MIN_CHARS:
+        reason = (
+            f"shallow content ({total_chars} chars; "
+            f"{', '.join(shallow_metrics.get('shallow_reasons') or ['chrome'])})"
+        )
+
     return {
         "flagged": flagged,
         "reason": reason,
@@ -82,6 +244,9 @@ def assess_content(chunks: List[Dict[str, Any]]) -> Dict[str, Any]:
         "total_usable_chars": total_chars,
         "n_input_chunks": len(chunks),
         "n_usable_chunks": len(usable),
+        "shallow": shallow,
+        "shallow_metrics": shallow_metrics,
+        "insufficient_source_content": flagged,
     }
 
 
@@ -123,7 +288,6 @@ def apply_thin_input_caps(
     stats["max_themes"] = max_themes
     stats["max_insights"] = max_insights
 
-    # Rank insights by confidence (desc), stable on original index
     ranked_ins = sorted(
         enumerate(insights),
         key=lambda pair: (
@@ -136,7 +300,6 @@ def apply_thin_input_caps(
     old_to_new = {old: new for new, old in enumerate(keep_ins_idx)}
     capped_insights = [insights[i] for i in keep_ins_idx]
 
-    # Rank themes by severity; remap insight_indices
     ranked_th = sorted(
         themes,
         key=lambda t: float(t.get("severity_score") or 0.0),
@@ -153,13 +316,11 @@ def apply_thin_input_caps(
         th["frequency"] = len(new_indices) or th.get("frequency") or 1
         capped_themes.append(th)
 
-    # Ensure every kept insight is claimed by at least one theme when possible
     claimed = set()
     for th in capped_themes:
         claimed.update(th.get("insight_indices") or [])
     unclaimed = [i for i in range(len(capped_insights)) if i not in claimed]
     if unclaimed and capped_themes:
-        # Attach leftovers to the top theme
         top = capped_themes[0]
         top["insight_indices"] = list(top.get("insight_indices") or []) + unclaimed
         top["frequency"] = len(top["insight_indices"])

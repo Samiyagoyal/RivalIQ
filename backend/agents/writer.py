@@ -1,6 +1,7 @@
 """
 Writer Agent – generates actionable artifacts (battlecards, messaging, roadmap tickets).
 Routes LLM calls through the model gateway (Anthropic or Gemini).
+Stage 2: optional focus_context prepended to prompts; artifact schema unchanged.
 """
 import json
 import logging
@@ -24,22 +25,41 @@ class WriterAgent:
         theme: Dict[str, Any],
         insights: List[Dict[str, Any]],
         competitor_name: str,
+        focus_context: str = "",
     ) -> Dict[str, str]:
         """Generate an artifact based on action type, theme, and evidence."""
         if action_type == "battlecard":
-            return await self._generate_battlecard(theme, insights, competitor_name)
+            return await self._generate_battlecard(
+                theme, insights, competitor_name, focus_context=focus_context
+            )
         elif action_type == "messaging":
-            return await self._generate_messaging(theme, insights, competitor_name)
+            return await self._generate_messaging(
+                theme, insights, competitor_name, focus_context=focus_context
+            )
         elif action_type == "roadmap":
-            return await self._generate_roadmap_ticket(theme, insights, competitor_name)
+            return await self._generate_roadmap_ticket(
+                theme, insights, competitor_name, focus_context=focus_context
+            )
         else:
             return {"content": "No artifact generated for 'ignore' action type.", "citations": "[]"}
 
+    def _with_focus(self, focus_context: str, body: str) -> str:
+        fc = (focus_context or "").strip()
+        if not fc:
+            return body
+        return f"{fc}\n{body}"
+
     async def _generate_battlecard(
-        self, theme: Dict, insights: List[Dict], competitor_name: str
+        self,
+        theme: Dict,
+        insights: List[Dict],
+        competitor_name: str,
+        focus_context: str = "",
     ) -> Dict[str, str]:
         evidence = self._format_evidence(insights)
-        prompt = f"""You are a competitive intelligence expert. Generate a detailed battlecard section for the sales team.
+        prompt = self._with_focus(
+            focus_context,
+            f"""You are a competitive intelligence expert. Generate a detailed battlecard section for the sales team.
 
 COMPETITOR: {competitor_name}
 WEAKNESS THEME: {theme.get('name', 'Unknown')}
@@ -56,15 +76,22 @@ Generate a battlecard in Markdown with these sections:
 4. **Objection Handling** - Table with 2-3 common objections and responses
 5. **Competitive Positioning** - Our advantages vs their weaknesses
 
-Every claim MUST cite a source. Be specific and actionable. Use Markdown formatting."""
+Every claim MUST cite a source. Be specific and actionable. Use Markdown formatting.""",
+        )
 
         return await self._call_llm(prompt, insights)
 
     async def _generate_messaging(
-        self, theme: Dict, insights: List[Dict], competitor_name: str
+        self,
+        theme: Dict,
+        insights: List[Dict],
+        competitor_name: str,
+        focus_context: str = "",
     ) -> Dict[str, str]:
         evidence = self._format_evidence(insights)
-        prompt = f"""You are a product marketing copywriter. Generate messaging recommendations based on competitor intelligence.
+        prompt = self._with_focus(
+            focus_context,
+            f"""You are a product marketing copywriter. Generate messaging recommendations based on competitor intelligence.
 
 COMPETITOR: {competitor_name}
 THEME: {theme.get('name', 'Unknown')}
@@ -80,15 +107,22 @@ Generate a messaging document in Markdown with:
 4. **Evidence Points** - Cited facts supporting the messaging
 5. **Channels** - Where to deploy this messaging
 
-Cite all evidence with [Source - Date - URL] format."""
+Cite all evidence with [Source - Date - URL] format.""",
+        )
 
         return await self._call_llm(prompt, insights)
 
     async def _generate_roadmap_ticket(
-        self, theme: Dict, insights: List[Dict], competitor_name: str
+        self,
+        theme: Dict,
+        insights: List[Dict],
+        competitor_name: str,
+        focus_context: str = "",
     ) -> Dict[str, str]:
         evidence = self._format_evidence(insights)
-        prompt = f"""You are a product manager. Generate a roadmap ticket based on competitive intelligence.
+        prompt = self._with_focus(
+            focus_context,
+            f"""You are a product manager. Generate a roadmap ticket based on competitive intelligence.
 
 COMPETITOR: {competitor_name}
 THEME: {theme.get('name', 'Unknown')}
@@ -107,7 +141,8 @@ Generate a roadmap ticket in Markdown with:
 7. **Competitive Evidence** - Cited quotes driving this request
 8. **Estimated Effort** - Rough sizing
 
-Cite all evidence with [Source - Date] format."""
+Cite all evidence with [Source - Date] format.""",
+        )
 
         return await self._call_llm(prompt, insights)
 
@@ -182,12 +217,15 @@ Cite all evidence with [Source - Date] format."""
         competitor_name: str,
         themes: List[Dict[str, Any]],
         insights: List[Dict[str, Any]],
+        focus_context: str = "",
     ) -> str:
         """Generate a full competitive snapshot report."""
         themes_text = json.dumps(themes, indent=2)
         insights_text = json.dumps(insights[:20], indent=2)  # Limit for token budget
 
-        prompt = f"""You are a competitive intelligence strategist. Generate a comprehensive competitive snapshot report for "{competitor_name}".
+        prompt = self._with_focus(
+            focus_context,
+            f"""You are a competitive intelligence strategist. Generate a comprehensive competitive snapshot report for "{competitor_name}".
 
 THEMES:
 {themes_text}
@@ -205,7 +243,8 @@ Generate a JSON object with these fields:
 - "theme_count": {len(themes)}
 - "avg_confidence": calculated average confidence from the insights
 
-Return ONLY valid JSON. All claims must be supported by the themes/insights provided."""
+Return ONLY valid JSON. All claims must be supported by the themes/insights provided.""",
+        )
 
         try:
             text = await self.gateway.chat(prompt)

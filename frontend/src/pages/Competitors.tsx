@@ -18,7 +18,9 @@ export default function Competitors() {
   const [competitors, setCompetitors] = useState<Competitor[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
-  const [form, setForm] = useState<CompetitorCreate>({ name: '', url: '', sector: '', description: '' });
+  const [form, setForm] = useState<CompetitorCreate>({
+    name: '', url: '', sector: '', description: '', focus_area: '',
+  });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -43,7 +45,7 @@ export default function Competitors() {
     setError('');
     try {
       await api.createCompetitor(form);
-      setForm({ name: '', url: '', sector: '', description: '' });
+      setForm({ name: '', url: '', sector: '', description: '', focus_area: '' });
       setShowAdd(false);
       load();
     } catch (e: any) {
@@ -294,6 +296,18 @@ export default function Competitors() {
           <div>
             <label className="label">Description</label>
             <textarea className="input min-h-[80px]" placeholder="Brief description of this competitor..." value={form.description || ''} onChange={e => setForm({ ...form, description: e.target.value })} />
+          </div>
+          <div>
+            <label className="label">Research focus</label>
+            <input
+              className="input"
+              placeholder="e.g. pricing, enterprise security, AI features"
+              value={form.focus_area || ''}
+              onChange={e => setForm({ ...form, focus_area: e.target.value })}
+            />
+            <p className="text-[10px] text-zinc-600 mt-1">
+              Used when you run Auto-Research on Sources — scopes what to look for.
+            </p>
           </div>
           <div className="flex justify-end gap-3 pt-2">
             <button onClick={() => setShowAdd(false)} className="btn-secondary">Cancel</button>
