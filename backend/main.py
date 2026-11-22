@@ -20,8 +20,14 @@ from fastapi.staticfiles import StaticFiles
 from config import (
     BACKEND_PORT,
     ANTHROPIC_API_KEY,
+    GEMINI_API_KEY,
+    LLM_PROVIDER,
     USE_BLAXEL,
     USE_WHITECIRCLE,
+    USE_FIXTURES,
+    USE_TOOL_AGENT,
+    USE_LANGFUSE,
+    USE_GEMINI,
     BLAXEL_WORKSPACE,
 )
 from database import init_db
@@ -41,25 +47,67 @@ async def lifespan(app: FastAPI):
     await init_db()
 
     # ── Report integration status ──────────────────────────
-    if not ANTHROPIC_API_KEY:
-        logger.error(
-            "ANTHROPIC_API_KEY is not set! "
-            "Add it to .env — the app cannot function without it."
-        )
+    if USE_GEMINI or (LLM_PROVIDER or "").lower() in ("gemini", "google"):
+        if GEMINI_API_KEY:
+            logger.info("LLM provider: Gemini (GEMINI_API_KEY set)")
+        else:
+            logger.error("LLM_PROVIDER=gemini but GEMINI_API_KEY is not set")
+    elif ANTHROPIC_API_KEY:
+        logger.info("LLM provider: Anthropic (ANTHROPIC_API_KEY set)")
     else:
-        logger.info("Anthropic API key configured")
+        logger.error(
+            "No LLM API key set — add GEMINI_API_KEY (LLM_PROVIDER=gemini) "
+            "or ANTHROPIC_API_KEY to .env"
+        )
 
     if USE_BLAXEL:
         logger.info(f"Blaxel integration ACTIVE (workspace: {BLAXEL_WORKSPACE})")
         logger.info("  → LLM calls routed through Blaxel model gateway")
-    else:
-        logger.info("Blaxel integration not configured — using direct Anthropic")
+    elif not USE_GEMINI:
+        logger.info("Blaxel not configured — using direct Anthropic when keyed")
 
     if USE_WHITECIRCLE:
         logger.info("White Circle AI integration ACTIVE")
         logger.info("  → Artifact evaluation via White Circle guardrails")
     else:
         logger.info("White Circle AI not configured — using built-in LLM-as-judge")
+
+    if USE_FIXTURES:
+        logger.info("USE_FIXTURES=1 — pipelines replay golden fixtures (no scrape/LLM)")
+    if USE_TOOL_AGENT and not USE_FIXTURES:
+        logger.info("USE_TOOL_AGENT=1 — ingest uses Claude tool-calling agent loop")
+    if USE_LANGFUSE:
+        logger.info("Langfuse tracing ACTIVE")
+    else:
+        logger.info("Langfuse not configured — set LANGFUSE_* keys for observability")
+
+    # Auto-seed golden fixture when running in fixture/demo mode with an empty DB
+    if USE_FIXTURES:
+        try:
+            from database import async_session
+            from models import Competitor
+            from sqlalchemy import select, func
+            from agents.orchestrator import get_orchestrator
+            from fixtures.loader import get_default_fixture_id, load_fixture_run
+
+            async with async_session() as db:
+                count = (await db.execute(select(func.count(Competitor.id)))).scalar() or 0
+                if count == 0:
+                    fid = get_default_fixture_id()
+                    data = load_fixture_run(fid)
+                    meta = (data.get("manifest") or {}).get("competitor") or {}
+                    comp = Competitor(
+                        name=meta.get("name") or "Fixture Competitor",
+                        url=meta.get("url"),
+                        sector=meta.get("sector"),
+                        description=meta.get("description"),
+                    )
+                    db.add(comp)
+                    await db.flush()
+                    await get_orchestrator()._ingest_from_fixture(db, comp.id, run_id=fid)
+                    logger.info(f"Auto-seeded fixture '{fid}' into empty database")
+        except Exception as e:
+            logger.warning(f"Auto-seed skipped: {e}")
 
     logger.info("RivalIQ backend ready")
     yield
@@ -89,6 +137,7 @@ from routes.themes import router as themes_router
 from routes.actions import router as actions_router
 from routes.reports import router as reports_router
 from routes.monitoring import router as monitoring_router
+from routes.runs import router as runs_router
 
 app.include_router(competitors_router)
 app.include_router(sources_router)
@@ -96,32 +145,49 @@ app.include_router(themes_router)
 app.include_router(actions_router)
 app.include_router(reports_router)
 app.include_router(monitoring_router)
+app.include_router(runs_router)
 
 
 @app.get("/api/health")
 async def health_check():
+    has_llm = bool(ANTHROPIC_API_KEY or GEMINI_API_KEY)
+    mode = "fixture" if USE_FIXTURES else ("live" if has_llm else "no_api_key")
+    provider = "gemini" if USE_GEMINI else ("anthropic" if ANTHROPIC_API_KEY else (LLM_PROVIDER or "none"))
     return {
         "status": "ok",
-        "mode": "live" if ANTHROPIC_API_KEY else "no_api_key",
-        "version": "1.0.0",
+        "mode": mode,
+        "llm_provider": provider,
+        "version": "1.1.0",
         "integrations": {
             "blaxel": USE_BLAXEL,
             "anthropic": bool(ANTHROPIC_API_KEY),
+            "gemini": bool(GEMINI_API_KEY),
             "whitecircle": USE_WHITECIRCLE,
-            "lovable": True,  # Frontend UI framework
+            "langfuse": USE_LANGFUSE,
+            "fixtures": USE_FIXTURES,
+            "tool_agent": USE_TOOL_AGENT,
+            "lovable": True,
         },
     }
 
 
 @app.get("/api/config")
 async def get_config():
+    has_llm = bool(ANTHROPIC_API_KEY or GEMINI_API_KEY)
+    mode = "fixture" if USE_FIXTURES else ("live" if has_llm else "no_api_key")
+    provider = "gemini" if USE_GEMINI else ("anthropic" if ANTHROPIC_API_KEY else (LLM_PROVIDER or "none"))
     return {
-        "mode": "live" if ANTHROPIC_API_KEY else "no_api_key",
-        "has_api_key": bool(ANTHROPIC_API_KEY),
+        "mode": mode,
+        "llm_provider": provider,
+        "has_api_key": has_llm,
+        "use_fixtures": USE_FIXTURES,
+        "use_tool_agent": USE_TOOL_AGENT,
         "integrations": {
             "blaxel": USE_BLAXEL,
             "anthropic": bool(ANTHROPIC_API_KEY),
+            "gemini": bool(GEMINI_API_KEY),
             "whitecircle": USE_WHITECIRCLE,
+            "langfuse": USE_LANGFUSE,
             "lovable": True,
         },
     }

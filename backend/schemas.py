@@ -47,6 +47,12 @@ class SourceOut(BaseModel):
 
 
 # ── Insights ─────────────────────────────────────────────────
+class EvidenceItem(BaseModel):
+    chunk_id: Optional[str] = None
+    url: Optional[str] = None
+    quote: Optional[str] = None
+
+
 class InsightOut(BaseModel):
     id: int
     source_id: int
@@ -59,6 +65,7 @@ class InsightOut(BaseModel):
     confidence: float
     source_url: Optional[str]
     source_date: Optional[str]
+    evidence: List[EvidenceItem] = []
     created_at: datetime
 
     class Config:
@@ -198,6 +205,51 @@ class IngestResponse(BaseModel):
     insights_extracted: int = 0
     themes_generated: int = 0
     message: str = ""
+    pipeline_run_id: Optional[int] = None
+    mode: Optional[str] = None
+    tool_calls: Optional[int] = None
+
+
+# ── Pipeline runs / fixtures ─────────────────────────────────
+class PipelineRunOut(BaseModel):
+    id: int
+    competitor_id: Optional[int] = None
+    run_type: str
+    mode: str
+    status: str
+    fixture_id: Optional[str] = None
+    trace_id: Optional[str] = None
+    export_path: Optional[str] = None
+    sources_created: int = 0
+    insights_extracted: int = 0
+    themes_generated: int = 0
+    message: Optional[str] = None
+    tool_calls: Optional[List[Any]] = None
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class FixtureRunOut(BaseModel):
+    id: str
+    path: str
+    competitor_name: Optional[str] = None
+    description: Optional[str] = None
+    created_at: Optional[str] = None
+
+
+class SeedFixtureResponse(BaseModel):
+    status: str
+    fixture_id: str
+    competitor_id: int
+    competitor_name: str
+    sources_created: int = 0
+    insights_extracted: int = 0
+    themes_generated: int = 0
+    message: str = ""
+    pipeline_run_id: Optional[int] = None
 
 
 # Fix forward refs
