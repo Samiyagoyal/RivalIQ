@@ -27,6 +27,18 @@ from agents.focus_scope import (
     format_focus_context,
     rank_chunks_by_focus,
 )
+
+
+def _focus_prompt_context(comp_name: str, focus: Dict[str, Any]) -> str:
+    """Build binding SCOPED ANALYSIS CONTEXT for extract/cluster/writer prompts."""
+    return format_focus_context(
+        company=comp_name,
+        focus_area=focus.get("focus_area"),
+        our_angle=focus.get("our_angle"),
+        key_questions=focus.get("key_questions") or [],
+        sector=focus.get("sector"),
+        description=focus.get("description"),
+    )
 from services.pipeline_runs import start_run, finish_run
 from evals_capture import get_eval_session, assign_insight_theme_ids
 from evals_capture.session import reset_eval_session
@@ -377,10 +389,16 @@ class Orchestrator:
         chunks: List[Dict[str, Any]],
         competitor_name: str,
         run_id: str,
+        focus: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Extract insights + cluster themes; attach stable IDs + validate evidence."""
+        """Extract insights + cluster themes; attach stable IDs + validate evidence.
+        Focus/context is injected into every extract and cluster prompt.
+        """
         from agents.content_gate import assess_content
         from agents.citation_validator import validate_insights
+
+        focus = focus or {}
+        focus_context = _focus_prompt_context(competitor_name, focus)
 
         gate = assess_content(chunks)
         use = gate["usable_chunks"][:10]
@@ -405,7 +423,10 @@ class Orchestrator:
 
         # Per-chunk extract so evidence stays specific (not all chunks on every insight)
         raw_insights = await self.clusterer.extract_insights_from_chunks(
-            use, competitor_name
+            use,
+            competitor_name,
+            focus_context=focus_context,
+            focus=focus,
         )
         raw_insights, cit_stats = validate_insights(raw_insights, use, drop_empty=True)
 
@@ -418,7 +439,10 @@ class Orchestrator:
         )
 
         raw_themes = await self.clusterer.cluster_into_themes(
-            raw_insights, competitor_name
+            raw_insights,
+            competitor_name,
+            focus_context=focus_context,
+            focus=focus,
         )
         raw_insights, raw_themes, cap_stats = apply_thin_input_caps(
             raw_insights, raw_themes, total_chars
@@ -438,6 +462,7 @@ class Orchestrator:
             "content_gate": gate,
             "citation_stats": cit_stats,
             "thin_input_caps": cap_stats,
+            "focus_context_applied": bool(focus_context),
         }
 
     def _resolve_and_persist_focus(
@@ -468,10 +493,16 @@ class Orchestrator:
             if key_questions is not None:
                 comp.key_questions = json.dumps(kq) if kq else None
 
-        return {"focus_area": fa, "our_angle": oa, "key_questions": kq}
+        return {
+            "focus_area": fa,
+            "our_angle": oa,
+            "key_questions": kq,
+            "sector": getattr(comp, "sector", None) or stored.get("sector"),
+            "description": getattr(comp, "description", None) or stored.get("description"),
+        }
 
-    @staticmethod
     def _apply_focus_rank(
+        self,
         chunks: List[Dict[str, Any]],
         focus: Dict[str, Any],
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -480,6 +511,8 @@ class Orchestrator:
             focus.get("focus_area"),
             our_angle=focus.get("our_angle"),
             key_questions=focus.get("key_questions") or [],
+            sector=focus.get("sector"),
+            description=focus.get("description"),
         )
         return ranked, stats
 
@@ -622,6 +655,7 @@ class Orchestrator:
                         chunks=collector_out["chunks"],
                         competitor_name=comp.name,
                         run_id=eval_sess.run_id,
+                        focus=focus,
                     ),
                 )
                 insight_objects, themes_created = await self._persist_insights_and_themes(
@@ -819,6 +853,7 @@ class Orchestrator:
             chunks=collector_out["chunks"],
             competitor_name=comp.name,
             run_id=run_id,
+            focus=focus,
         )
         insight_objects, themes_created = await self._persist_insights_and_themes(
             db,
@@ -910,11 +945,18 @@ class Orchestrator:
 
         await db.commit()
 
+        focus = self._resolve_and_persist_focus(comp)
+        focus_context = _focus_prompt_context(comp.name, focus)
+
         chunks = self.collector.chunk_text(text)
         combined_text = "\n\n---\n\n".join(chunks[:10])
 
         raw_insights = await self.clusterer.extract_insights(
-            [combined_text], f"pdf:{filename}", comp.name
+            [combined_text],
+            f"pdf:{filename}",
+            comp.name,
+            focus_context=focus_context,
+            focus=focus,
         )
 
         insight_objects = []
@@ -935,7 +977,12 @@ class Orchestrator:
 
         await db.flush()
 
-        raw_themes = await self.clusterer.cluster_into_themes(raw_insights, comp.name)
+        raw_themes = await self.clusterer.cluster_into_themes(
+            raw_insights,
+            comp.name,
+            focus_context=focus_context,
+            focus=focus,
+        )
         themes_created = 0
         for raw_theme in raw_themes:
             theme = Theme(
@@ -1113,11 +1160,21 @@ class Orchestrator:
         chunk_texts = [c["text"] for c in ranked_chunks]
         source_ids = [c["source_id"] for c in ranked_chunks]
         combined_text = "\n\n---\n\n".join(chunk_texts[:10])
+        focus_context = _focus_prompt_context(comp.name, focus)
 
         raw_insights = await self.clusterer.extract_insights(
-            [combined_text], "internet_research", comp.name
+            [combined_text],
+            "internet_research",
+            comp.name,
+            focus_context=focus_context,
+            focus=focus,
         )
-        raw_themes = await self.clusterer.cluster_into_themes(raw_insights, comp.name)
+        raw_themes = await self.clusterer.cluster_into_themes(
+            raw_insights,
+            comp.name,
+            focus_context=focus_context,
+            focus=focus,
+        )
         insight_objects, themes_created = await self._persist_insights_and_themes(
             db, competitor_id, source_ids[0], raw_insights, raw_themes, "internet_research"
         )
@@ -1213,12 +1270,7 @@ class Orchestrator:
         comp = await db.get(Competitor, competitor_id)
         comp_name = comp.name if comp else "Unknown"
         focus = focus_dict_from_competitor(comp) if comp else {}
-        focus_context = format_focus_context(
-            company=comp_name,
-            focus_area=focus.get("focus_area"),
-            our_angle=focus.get("our_angle"),
-            key_questions=focus.get("key_questions") or [],
-        )
+        focus_context = _focus_prompt_context(comp_name, focus)
 
         # Auto-generate title if not provided
         if not title:
@@ -1521,12 +1573,7 @@ class Orchestrator:
         ]
 
         focus = focus_dict_from_competitor(comp)
-        focus_context = format_focus_context(
-            company=comp.name,
-            focus_area=focus.get("focus_area"),
-            our_angle=focus.get("our_angle"),
-            key_questions=focus.get("key_questions") or [],
-        )
+        focus_context = _focus_prompt_context(comp.name, focus)
         report_content = await self.writer.generate_snapshot_report(
             comp.name, themes_list, insights_list, focus_context=focus_context
         )
