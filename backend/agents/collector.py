@@ -53,7 +53,8 @@ class CollectorAgent:
         ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "gzip, deflate, br",
+        # Avoid brotli ('br') unless brotli codec is installed — otherwise body stays binary junk
+        "Accept-Encoding": "gzip, deflate",
         "DNT": "1",
         "Connection": "keep-alive",
         "Upgrade-Insecure-Requests": "1",
@@ -104,20 +105,50 @@ class CollectorAgent:
 
     # ── HTML Text Extraction ─────────────────────────────────
 
+    def _meta_fallback_text(self, soup: BeautifulSoup) -> str:
+        """Title + meta/OG descriptions — used when body is an empty SPA shell."""
+        parts: List[str] = []
+        title = soup.find("title")
+        if title:
+            t = title.get_text(strip=True)
+            if t:
+                parts.append(t)
+        for meta in soup.find_all("meta"):
+            name = (meta.get("name") or meta.get("property") or "").lower()
+            content = (meta.get("content") or "").strip()
+            if not content:
+                continue
+            if name in (
+                "description",
+                "og:description",
+                "og:title",
+                "twitter:description",
+                "twitter:title",
+            ):
+                if content not in parts:
+                    parts.append(content)
+        return "\n".join(parts)
+
     def _extract_text(self, html: str, source_type: str) -> str:
         """Parse HTML and extract meaningful text based on source type."""
         soup = BeautifulSoup(html, "html.parser")
+        meta_text = self._meta_fallback_text(soup)
 
         # Remove non-content elements
         for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript", "svg", "img", "iframe"]):
             tag.decompose()
 
         if source_type == "reddit":
-            return self._extract_reddit(soup)
+            text = self._extract_reddit(soup)
         elif source_type in ("g2", "capterra", "trustpilot"):
-            return self._extract_reviews(soup)
+            text = self._extract_reviews(soup)
         else:
-            return self._extract_generic(soup)
+            text = self._extract_generic(soup)
+
+        # JS-heavy homepages often ship almost no body text; keep meta as last resort
+        if (not text or len(text.strip()) < 50) and meta_text and len(meta_text.strip()) >= 50:
+            return meta_text
+        return text
 
     def _extract_reddit(self, soup: BeautifulSoup) -> str:
         """Extract Reddit post and comments."""
@@ -181,6 +212,37 @@ class CollectorAgent:
                 break
 
         return chunks
+
+    def build_structured_chunks(
+        self,
+        text: str,
+        *,
+        source_url: str,
+        run_id: str = "run",
+        start_index: int = 0,
+        fetched_at=None,
+        apply_content_gate: bool = True,
+    ):
+        """
+        Chunk text and attach stable IDs (chunk_id, source_url, fetched_at).
+        When apply_content_gate=True, drops short/non-printable chunks.
+        """
+        from evals_capture.ids import assign_chunk_ids
+        from agents.content_gate import filter_usable_chunks
+
+        structured = assign_chunk_ids(
+            self.chunk_text(text),
+            source_url=source_url,
+            fetched_at=fetched_at,
+            run_id=run_id,
+            start_index=start_index,
+        )
+        if apply_content_gate:
+            usable, drops = filter_usable_chunks(structured)
+            if drops:
+                logger.info(f"content_gate dropped {len(drops)} chunks for {source_url}")
+            return usable
+        return structured
 
     # ── PDF Extraction ───────────────────────────────────────
 

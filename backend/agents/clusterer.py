@@ -4,7 +4,7 @@ Routes LLM calls through Blaxel model gateway (if configured) or direct Anthropi
 """
 import json
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 from integrations.model_gateway import get_model_gateway
 
@@ -21,17 +21,36 @@ class ClustererAgent:
     async def extract_insights(
         self, chunks: List[str], source_url: str, competitor_name: str
     ) -> List[Dict[str, Any]]:
-        """Extract structured insights from text chunks using LLM."""
-        all_insights = []
-        for i, chunk in enumerate(chunks):
+        """Extract structured insights from plain text chunks (legacy)."""
+        structured = [
+            {"text": c, "source_url": source_url, "chunk_id": None}
+            for c in chunks
+        ]
+        return await self.extract_insights_from_chunks(structured, competitor_name)
+
+    async def extract_insights_from_chunks(
+        self,
+        chunks: List[Dict[str, Any]],
+        competitor_name: str,
+    ) -> List[Dict[str, Any]]:
+        """
+        Extract insights per structured chunk so evidence stays tied to that chunk.
+        Each insight gets evidence: [{chunk_id, url, quote}] (1 item from this chunk).
+        """
+        all_insights: List[Dict[str, Any]] = []
+        for i, ch in enumerate(chunks):
+            text = ch.get("text") or ""
+            url = ch.get("source_url") or ""
+            cid = ch.get("chunk_id")
             try:
-                insights = await self._extract_from_chunk(chunk, source_url, competitor_name)
+                insights = await self._extract_from_chunk(
+                    text, url, competitor_name, chunk_id=cid
+                )
                 all_insights.extend(insights)
             except Exception as e:
                 logger.error(f"Error extracting insights from chunk {i}: {e}")
                 continue
 
-        # Deduplicate by text similarity
         seen_texts = set()
         unique = []
         for ins in all_insights:
@@ -40,22 +59,30 @@ class ClustererAgent:
                 seen_texts.add(key)
                 unique.append(ins)
 
-        logger.info(f"Extracted {len(unique)} unique insights from {len(chunks)} chunks")
+        logger.info(
+            f"Extracted {len(unique)} unique insights from {len(chunks)} chunks"
+        )
         return unique
 
     async def _extract_from_chunk(
-        self, chunk: str, source_url: str, competitor_name: str
+        self,
+        chunk: str,
+        source_url: str,
+        competitor_name: str,
+        *,
+        chunk_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Use LLM to extract insights from a single chunk."""
+        """Use LLM to extract insights from a single chunk with verbatim evidence."""
         prompt = f"""Analyze the following text about competitor "{competitor_name}" and extract competitive insights.
 
 TEXT:
 {chunk}
 
 SOURCE URL: {source_url}
+CHUNK_ID: {chunk_id or "unknown"}
 
 Extract each distinct competitive insight as a JSON object with these fields:
-- "text": concise summary of the insight (1-2 sentences)
+- "text": concise summary of the insight (1-2 sentences). ONLY facts supported by the TEXT.
 - "sentiment": one of "positive", "negative", "neutral", "mixed"
 - "sentiment_score": float from -1.0 (very negative) to 1.0 (very positive). Calculate this precisely:
   * -1.0 to -0.7: Strongly negative — explicit complaints, severe criticisms, deal-breakers mentioned
@@ -67,7 +94,8 @@ Extract each distinct competitive insight as a JSON object with these fields:
   * 0.7 to 1.0: Strongly positive — enthusiastic endorsement, major differentiator, exceptional praise
   The score MUST be grounded in the actual language and tone of the source text. Do not default to round numbers — use precise values (e.g. -0.65, 0.42, -0.15).
 - "persona": likely job role of the person expressing this (e.g. "DevOps Engineer", "Product Manager", "Customer"). Infer from context clues in the text.
-- "quote": the most relevant direct quote from the text (verbatim, 1-2 sentences max). If no direct quote available, use the most relevant phrase.
+- "quote": VERBATIM contiguous span copied from TEXT (1-2 sentences max). Must appear exactly in TEXT.
+- "evidence": array of 1 object: {{"chunk_id": "{chunk_id or "unknown"}", "url": "{source_url}", "quote": "<same verbatim quote>"}}
 - "confidence": float 0.0-1.0 indicating how confident you are in this insight. Base this on:
   * 0.9-1.0: Direct quote with clear attribution, verifiable claim
   * 0.7-0.9: Clear statement but indirect or partial attribution
@@ -75,6 +103,7 @@ Extract each distinct competitive insight as a JSON object with these fields:
   * 0.3-0.5: Weak signal, heavily inferred
   * Below 0.3: Speculative, barely supported
 
+Do NOT invent products, integrations, numbers, or motives absent from TEXT.
 Return ONLY a JSON array of insight objects. If no meaningful insights, return [].
 Do not include any explanatory text outside the JSON array."""
 
@@ -84,11 +113,45 @@ Do not include any explanatory text outside the JSON array."""
             start = text.find("[")
             end = text.rfind("]") + 1
             if start >= 0 and end > start:
-                return json.loads(text[start:end])
-            return []
+                raw = json.loads(text[start:end])
+            else:
+                return []
         except json.JSONDecodeError:
             logger.error(f"Failed to parse insights JSON: {text[:200]}")
             return []
+
+        # Normalize evidence + chunk_ids to this chunk only
+        out: List[Dict[str, Any]] = []
+        for ins in raw if isinstance(raw, list) else []:
+            if not isinstance(ins, dict):
+                continue
+            quote = (ins.get("quote") or "").strip()
+            evidence = ins.get("evidence")
+            if not isinstance(evidence, list) or not evidence:
+                evidence = [{
+                    "chunk_id": chunk_id,
+                    "url": source_url,
+                    "quote": quote,
+                }] if quote else []
+            # Force this chunk's id/url; keep 1–3 items max
+            cleaned = []
+            for ev in evidence[:3]:
+                if not isinstance(ev, dict):
+                    continue
+                cleaned.append({
+                    "chunk_id": chunk_id or ev.get("chunk_id"),
+                    "url": source_url or ev.get("url"),
+                    "quote": (ev.get("quote") or quote or "").strip(),
+                })
+            if not cleaned and quote:
+                cleaned = [{"chunk_id": chunk_id, "url": source_url, "quote": quote}]
+            ins["evidence"] = cleaned
+            ins["chunk_ids"] = [e["chunk_id"] for e in cleaned if e.get("chunk_id")]
+            ins["source_url"] = source_url or ins.get("source_url")
+            if cleaned and not ins.get("quote"):
+                ins["quote"] = cleaned[0].get("quote")
+            out.append(ins)
+        return out
 
     async def cluster_into_themes(
         self, insights: List[Dict[str, Any]], competitor_name: str
