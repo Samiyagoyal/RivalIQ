@@ -7,7 +7,7 @@ Pipeline agents for RivalIQ competitive research.
 | `collector.py` | Fetch URLs / PDFs / research; chunk text; apply content gate |
 | `clusterer.py` | LLM extract insights + cluster themes |
 | `writer.py` | Battlecards, messaging, roadmap, snapshot reports |
-| `evaluator.py` | Runtime 5-rubric quality scores (LLM-as-judge / White Circle) |
+| `evaluator.py` | Runtime 5-rubric quality scores (LLM-as-judge) |
 | `content_gate.py` | Drop thin/unusable scrapes; cap theme volume on thin input |
 | `citation_validator.py` | Drop evidence/quotes not grounded in source chunks |
 | `tool_agent.py` | Claude native tool-use loop (fetch → extract → cluster → finish) |

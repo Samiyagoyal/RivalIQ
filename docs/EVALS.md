@@ -5,7 +5,7 @@
 | Layer | Question | RivalIQ status |
 |-------|----------|----------------|
 | **Offline / CI evals** | Did this prompt or agent regress on a fixed test set? | DeepEval in `backend/tests/evals/` |
-| **Online / runtime judge** | Is *this* battlecard good enough to show the user? | `EvaluatorAgent` (LLM-as-judge or White Circle) |
+| **Online / runtime judge** | Is *this* battlecard good enough to show the user? | `EvaluatorAgent` (LLM-as-judge) |
 | **Observability** | Which tools ran, with what args, cost, and latency? | Langfuse spans on gateway + tools |
 
 ## Concepts to know
@@ -25,12 +25,11 @@
 | **Ragas** | RAG faithfulness / context recall | Skip for now — no embeddings/RAG yet |
 | **Langfuse** | Traces, tool spans, cost, online scores | **Chosen for observability** — free local Docker + free cloud tier |
 | **Braintrust / LangSmith** | Hosted experiment UX | Nice but more lock-in for learning |
-| **White Circle** | Hosted quality API | Optional alternate runtime judge |
 
 ## Locked stack
 
 - **Offline:** DeepEval — G-Eval metrics aligned with `EVAL_THRESHOLDS` in `backend/config.py`
-- **Online:** Keep `EvaluatorAgent` (same five rubrics)
+- **Online:** `EvaluatorAgent` LLM-as-judge (same five rubrics)
 - **Traces:** Langfuse wrapping `ModelGateway` and agent tools
 
 ## Rubrics (shared by UI, runtime judge, and DeepEval)
