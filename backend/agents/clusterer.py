@@ -1,12 +1,17 @@
 """
 Clusterer Agent – extracts insights and clusters them into themes.
 Routes LLM calls through the model gateway (Anthropic or Gemini).
+Focus/context is injected strongly into every extract and cluster prompt.
 """
 import json
 import logging
 from typing import List, Dict, Any, Optional
 
 from integrations.model_gateway import get_model_gateway
+from agents.focus_scope import (
+    prioritize_insights_by_focus,
+    prioritize_themes_by_focus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -19,23 +24,38 @@ class ClustererAgent:
         logger.info(f"ClustererAgent initialized (gateway: {self.gateway.gateway_mode})")
 
     async def extract_insights(
-        self, chunks: List[str], source_url: str, competitor_name: str
+        self,
+        chunks: List[str],
+        source_url: str,
+        competitor_name: str,
+        *,
+        focus_context: str = "",
+        focus: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Extract structured insights from plain text chunks (legacy)."""
         structured = [
             {"text": c, "source_url": source_url, "chunk_id": None}
             for c in chunks
         ]
-        return await self.extract_insights_from_chunks(structured, competitor_name)
+        return await self.extract_insights_from_chunks(
+            structured,
+            competitor_name,
+            focus_context=focus_context,
+            focus=focus,
+        )
 
     async def extract_insights_from_chunks(
         self,
         chunks: List[Dict[str, Any]],
         competitor_name: str,
+        *,
+        focus_context: str = "",
+        focus: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Extract insights per structured chunk so evidence stays tied to that chunk.
-        Each insight gets evidence: [{chunk_id, url, quote}] (1 item from this chunk).
+        When focus is set, prompts require on-focus extraction and results are
+        re-ranked / filtered by context match.
         """
         all_insights: List[Dict[str, Any]] = []
         for i, ch in enumerate(chunks):
@@ -44,7 +64,11 @@ class ClustererAgent:
             cid = ch.get("chunk_id")
             try:
                 insights = await self._extract_from_chunk(
-                    text, url, competitor_name, chunk_id=cid
+                    text,
+                    url,
+                    competitor_name,
+                    chunk_id=cid,
+                    focus_context=focus_context,
                 )
                 all_insights.extend(insights)
             except Exception as e:
@@ -59,6 +83,21 @@ class ClustererAgent:
                 seen_texts.add(key)
                 unique.append(ins)
 
+        if focus:
+            unique, stats = prioritize_insights_by_focus(
+                unique,
+                focus_area=focus.get("focus_area"),
+                our_angle=focus.get("our_angle"),
+                key_questions=focus.get("key_questions") or [],
+                sector=focus.get("sector"),
+                description=focus.get("description"),
+            )
+            if stats.get("applied"):
+                logger.info(
+                    f"Focus-prioritized insights: {stats['n_with_hit']}/{stats['n_in']} "
+                    f"on-focus → kept {stats['n_out']}"
+                )
+
         logger.info(
             f"Extracted {len(unique)} unique insights from {len(chunks)} chunks"
         )
@@ -71,10 +110,23 @@ class ClustererAgent:
         competitor_name: str,
         *,
         chunk_id: Optional[str] = None,
+        focus_context: str = "",
     ) -> List[Dict[str, Any]]:
         """Use LLM to extract insights from a single chunk with verbatim evidence."""
-        prompt = f"""Analyze the following text about competitor "{competitor_name}" and extract competitive insights.
+        scoped = (focus_context or "").strip()
+        scope_block = f"{scoped}\n" if scoped else ""
+        focus_rules = ""
+        if scoped:
+            focus_rules = """
+FOCUS RULES (mandatory when SCOPED ANALYSIS CONTEXT is present):
+- ONLY extract insights that clearly relate to the focus area, sector, description, angle, or key questions.
+- Skip generic marketing fluff, unrelated product areas, and off-topic noise.
+- Prefer complaints, gaps, pricing, reliability, and differentiation signals that answer the key questions.
+- If the TEXT has nothing on-focus, return [].
+"""
 
+        prompt = f"""{scope_block}Analyze the following text about competitor "{competitor_name}" and extract competitive insights.
+{focus_rules}
 TEXT:
 {chunk}
 
@@ -102,9 +154,10 @@ Extract each distinct competitive insight as a JSON object with these fields:
   * 0.5-0.7: Implied or inferred from context, some ambiguity
   * 0.3-0.5: Weak signal, heavily inferred
   * Below 0.3: Speculative, barely supported
+- "focus_relevance": float 0.0-1.0 — how strongly this insight matches the SCOPED ANALYSIS CONTEXT (1.0 = directly answers focus / key questions; 0.0 = unrelated). If no scope provided, use 0.5.
 
 Do NOT invent products, integrations, numbers, or motives absent from TEXT.
-Return ONLY a JSON array of insight objects. If no meaningful insights, return [].
+Return ONLY a JSON array of insight objects. If no meaningful on-focus insights, return [].
 Do not include any explanatory text outside the JSON array."""
 
         text = await self.gateway.chat(prompt)
@@ -125,6 +178,14 @@ Do not include any explanatory text outside the JSON array."""
         for ins in raw if isinstance(raw, list) else []:
             if not isinstance(ins, dict):
                 continue
+            # Drop clearly off-focus when scope is active
+            if scoped:
+                try:
+                    fr = float(ins.get("focus_relevance", 0.5))
+                except (TypeError, ValueError):
+                    fr = 0.5
+                if fr < 0.35:
+                    continue
             quote = (ins.get("quote") or "").strip()
             evidence = ins.get("evidence")
             if not isinstance(evidence, list) or not evidence:
@@ -133,7 +194,6 @@ Do not include any explanatory text outside the JSON array."""
                     "url": source_url,
                     "quote": quote,
                 }] if quote else []
-            # Force this chunk's id/url; keep 1–3 items max
             cleaned = []
             for ev in evidence[:3]:
                 if not isinstance(ev, dict):
@@ -154,37 +214,58 @@ Do not include any explanatory text outside the JSON array."""
         return out
 
     async def cluster_into_themes(
-        self, insights: List[Dict[str, Any]], competitor_name: str
+        self,
+        insights: List[Dict[str, Any]],
+        competitor_name: str,
+        *,
+        focus_context: str = "",
+        focus: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """Cluster insights into themes with severity scoring using LLM."""
         if not insights:
             return []
 
         insights_text = json.dumps(insights, indent=2)
+        scoped = (focus_context or "").strip()
+        scope_block = f"{scoped}\n" if scoped else ""
+        focus_rules = ""
+        if scoped:
+            focus_rules = """
+FOCUS RULES (mandatory):
+- Form themes that answer the SCOPED ANALYSIS CONTEXT first.
+- Prefer themes aligned with the focus area / key questions; put those first in the array.
+- Merge or drop off-topic insight clusters unless they are clear deal-breakers tied to the focus.
+- Set higher severity_score for on-focus weaknesses we can exploit.
+- Theme names and descriptions MUST reference the focus when applicable.
+"""
 
-        prompt = f"""You are a competitive intelligence analyst. Given these insights about competitor "{competitor_name}", cluster them into distinct competitive themes.
-
+        prompt = f"""{scope_block}You are a competitive intelligence analyst. Given these insights about competitor "{competitor_name}", cluster them into distinct competitive themes.
+{focus_rules}
 INSIGHTS:
 {insights_text}
 
 For each theme, provide:
 - "name": short theme name (3-6 words)
-- "description": 1-2 sentence description
+- "description": 1-2 sentence description (mention how it relates to the research focus when scoped)
 - "sentiment": overall sentiment ("positive", "negative", "neutral", "mixed")
 - "severity_score": float 0.0-1.0 — calculate this genuinely using the formula:
-  severity = (frequency_weight * 0.4) + (sentiment_intensity * 0.4) + (recency_weight * 0.2)
+  severity = (frequency_weight * 0.35) + (sentiment_intensity * 0.35) + (recency_weight * 0.15) + (focus_weight * 0.15)
   Where:
   * frequency_weight = min(1.0, number_of_insights_in_theme / total_insights). More mentions = higher weight.
-  * sentiment_intensity = average absolute sentiment_score of insights in this theme (e.g. avg of |-0.8|, |-0.6| = 0.7). Stronger negative/positive language = higher.
+  * sentiment_intensity = average absolute sentiment_score of insights in this theme.
   * recency_weight = 1.0 if signals appear very recent, 0.5 if moderately recent, 0.2 if old.
-  Show your calculation reasoning in the description. The score MUST reflect the actual data — do NOT use placeholder values.
+  * focus_weight = 1.0 if theme strongly matches SCOPED ANALYSIS CONTEXT, 0.5 if partial, 0.0 if unrelated.
+  The score MUST reflect the actual data — do NOT use placeholder values.
 - "frequency": actual count of insights belonging to this theme (not estimated — count them)
 - "recency_days": estimated days since most recent signal based on any date clues in the source text. If no date clues, use 30 as default.
 - "is_weakness": boolean, true if this is a competitor weakness we can exploit (based on negative sentiment insights)
-- "differentiation_move": if is_weakness, suggest a concrete differentiation action (1-2 sentences). If not a weakness, suggest how to counter this competitor strength.
+- "differentiation_move": if is_weakness, suggest a concrete differentiation action (1-2 sentences) aligned with our angle when provided. If not a weakness, suggest how to counter this competitor strength.
+- "focus_match": float 0.0-1.0 — how strongly this theme matches the scoped context (1.0 = core focus).
 - "insight_indices": array of 0-based indices into the insights array that belong to this theme
 
-Return ONLY a JSON array of theme objects. Merge similar insights into the same theme. Every insight should belong to at least one theme."""
+Return ONLY a JSON array of theme objects, ordered by focus_match then severity (highest first).
+Merge similar insights into the same theme. Every on-focus insight should belong to at least one theme.
+If scoped, prefer fewer high-relevance themes over many generic ones."""
 
         text = await self.gateway.chat(prompt)
 
@@ -192,8 +273,28 @@ Return ONLY a JSON array of theme objects. Merge similar insights into the same 
             start = text.find("[")
             end = text.rfind("]") + 1
             if start >= 0 and end > start:
-                return json.loads(text[start:end])
-            return []
+                themes = json.loads(text[start:end])
+            else:
+                return []
         except json.JSONDecodeError:
             logger.error(f"Failed to parse themes JSON: {text[:200]}")
             return []
+
+        if not isinstance(themes, list):
+            return []
+
+        if focus:
+            themes, stats = prioritize_themes_by_focus(
+                themes,
+                focus_area=focus.get("focus_area"),
+                our_angle=focus.get("our_angle"),
+                key_questions=focus.get("key_questions") or [],
+                sector=focus.get("sector"),
+                description=focus.get("description"),
+            )
+            if stats.get("applied"):
+                logger.info(
+                    f"Focus-prioritized themes: {stats.get('n_with_hit', 0)}/{stats['n_in']} on-focus"
+                )
+
+        return themes
