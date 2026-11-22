@@ -2,14 +2,9 @@
 RivalIQ Backend – Competitive Research Copilot
 FastAPI server with agent pipeline, evaluation, and full CRUD.
 
-Tech Stack:
-  - Blaxel: Agent orchestration & model gateway (if configured)
-  - Anthropic: LLM provider (Claude) for all agent logic
-  - White Circle AI: Quality monitoring & evaluation (if configured)
-  - Lovable: Frontend UI framework
+Tech stack: FastAPI orchestrator, Anthropic/Gemini, LLM-as-judge, optional Langfuse.
 """
 import logging
-import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -22,13 +17,10 @@ from config import (
     ANTHROPIC_API_KEY,
     GEMINI_API_KEY,
     LLM_PROVIDER,
-    USE_BLAXEL,
-    USE_WHITECIRCLE,
     USE_FIXTURES,
     USE_TOOL_AGENT,
     USE_LANGFUSE,
     USE_GEMINI,
-    BLAXEL_WORKSPACE,
 )
 from database import init_db
 
@@ -60,17 +52,7 @@ async def lifespan(app: FastAPI):
             "or ANTHROPIC_API_KEY to .env"
         )
 
-    if USE_BLAXEL:
-        logger.info(f"Blaxel integration ACTIVE (workspace: {BLAXEL_WORKSPACE})")
-        logger.info("  → LLM calls routed through Blaxel model gateway")
-    elif not USE_GEMINI:
-        logger.info("Blaxel not configured — using direct Anthropic when keyed")
-
-    if USE_WHITECIRCLE:
-        logger.info("White Circle AI integration ACTIVE")
-        logger.info("  → Artifact evaluation via White Circle guardrails")
-    else:
-        logger.info("White Circle AI not configured — using built-in LLM-as-judge")
+    logger.info("Artifact evaluation: built-in LLM-as-judge")
 
     if USE_FIXTURES:
         logger.info("USE_FIXTURES=1 — pipelines replay golden fixtures (no scrape/LLM)")
@@ -159,14 +141,11 @@ async def health_check():
         "llm_provider": provider,
         "version": "1.1.0",
         "integrations": {
-            "blaxel": USE_BLAXEL,
             "anthropic": bool(ANTHROPIC_API_KEY),
             "gemini": bool(GEMINI_API_KEY),
-            "whitecircle": USE_WHITECIRCLE,
             "langfuse": USE_LANGFUSE,
             "fixtures": USE_FIXTURES,
             "tool_agent": USE_TOOL_AGENT,
-            "lovable": True,
         },
     }
 
@@ -183,12 +162,9 @@ async def get_config():
         "use_fixtures": USE_FIXTURES,
         "use_tool_agent": USE_TOOL_AGENT,
         "integrations": {
-            "blaxel": USE_BLAXEL,
             "anthropic": bool(ANTHROPIC_API_KEY),
             "gemini": bool(GEMINI_API_KEY),
-            "whitecircle": USE_WHITECIRCLE,
             "langfuse": USE_LANGFUSE,
-            "lovable": True,
         },
     }
 

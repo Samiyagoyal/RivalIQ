@@ -1,6 +1,6 @@
 """
 Writer Agent – generates actionable artifacts (battlecards, messaging, roadmap tickets).
-Routes LLM calls through Blaxel model gateway (if configured) or direct Anthropic.
+Routes LLM calls through the model gateway (Anthropic or Gemini).
 """
 import json
 import logging

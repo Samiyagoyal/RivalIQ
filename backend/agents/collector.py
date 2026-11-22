@@ -1,6 +1,6 @@
 """
 Collector Agent – fetches and parses public web sources, PDFs, and internet research.
-Routes LLM calls through Blaxel model gateway (if configured) or direct Anthropic.
+Routes LLM calls through the model gateway (Anthropic or Gemini).
 """
 import io
 import json
@@ -354,7 +354,7 @@ class CollectorAgent:
         return entries
 
     async def _ask_claude_for_urls(self, name: str, sector: str) -> List[Dict[str, str]]:
-        """Ask LLM (via Blaxel/Anthropic gateway) to suggest specific, publicly accessible URLs."""
+        """Ask LLM to suggest specific, publicly accessible URLs."""
         gateway = get_model_gateway()
 
         prompt = f"""I need to research the company "{name}" (sector: {sector or 'unknown'}) for competitive intelligence.

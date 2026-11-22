@@ -13,11 +13,13 @@ import { SeverityMeter } from '../components/ScoreBar';
 type HealthInfo = {
   status: string;
   mode: string;
+  llm_provider?: string;
   integrations?: {
-    blaxel: boolean;
     anthropic: boolean;
-    whitecircle: boolean;
-    lovable: boolean;
+    gemini?: boolean;
+    langfuse?: boolean;
+    fixtures?: boolean;
+    tool_agent?: boolean;
   };
 };
 

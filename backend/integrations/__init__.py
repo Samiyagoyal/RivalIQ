@@ -1,1 +1,1 @@
-# RivalIQ Integrations: Blaxel, White Circle, Anthropic
+# RivalIQ Integrations: Anthropic / Gemini model gateway, Langfuse tracing
