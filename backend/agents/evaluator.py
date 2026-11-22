@@ -1,32 +1,22 @@
 """
-Evaluator Agent – scores artifacts for quality, hallucination, evidence, etc.
-Uses White Circle AI (if configured) or built-in LLM-as-judge via model gateway.
+Evaluator Agent – scores artifacts for quality via LLM-as-judge.
 """
 import json
 import logging
 from typing import Dict, Any, List
 
-from config import EVAL_THRESHOLDS, USE_WHITECIRCLE
+from config import EVAL_THRESHOLDS
 from integrations.model_gateway import get_model_gateway
-from integrations.whitecircle import get_whitecircle_client
 
 logger = logging.getLogger(__name__)
 
 
 class EvaluatorAgent:
-    """
-    Evaluates generated artifacts using White Circle AI (preferred)
-    or built-in LLM-as-judge through Blaxel/Anthropic model gateway.
-    """
+    """Evaluates generated artifacts with the built-in LLM-as-judge."""
 
     def __init__(self):
-        self.whitecircle = get_whitecircle_client()
         self.gateway = get_model_gateway()
-
-        if self.whitecircle.enabled:
-            logger.info("EvaluatorAgent initialized (White Circle AI)")
-        else:
-            logger.info(f"EvaluatorAgent initialized (LLM-as-judge via {self.gateway.gateway_mode})")
+        logger.info(f"EvaluatorAgent initialized (LLM-as-judge via {self.gateway.gateway_mode})")
 
     async def evaluate_artifact(
         self,
@@ -39,25 +29,7 @@ class EvaluatorAgent:
         """
         Evaluate an artifact on 5 rubrics (0-1 each).
         Returns scores + flagged status + reason.
-
-        Priority:
-          1. White Circle API (if WHITECIRCLE_API_KEY is set)
-          2. LLM-as-judge via Blaxel/Anthropic gateway (fallback)
         """
-
-        # ── Try White Circle first ────────────────────────────
-        if self.whitecircle.enabled:
-            try:
-                logger.info("━━━ EVALUATOR: Using White Circle AI for artifact evaluation ━━━")
-                result = await self.whitecircle.evaluate_artifact(
-                    artifact_content, artifact_type, theme, insights, citations_json
-                )
-                logger.info(f"━━━ EVALUATOR: White Circle result — overall={result.get('overall_score', '?')}, flagged={result.get('flagged', '?')} ━━━")
-                return result
-            except Exception as e:
-                logger.warning(f"━━━ EVALUATOR: White Circle failed ({e}), falling back to LLM-as-judge ━━━")
-
-        # ── Fallback: LLM-as-judge via gateway ────────────────
         logger.info("━━━ EVALUATOR: Using LLM-as-judge via model gateway ━━━")
         return await self._evaluate_with_llm(
             artifact_content, artifact_type, theme, insights, citations_json
@@ -124,7 +96,6 @@ Return ONLY a JSON object with keys: relevance, evidence_coverage, hallucination
             "flag_reason": scores.get("flag_reason"),
         }
 
-        # Calculate overall weighted score
         result["overall_score"] = round(
             (result["relevance"] * 0.25
              + result["evidence_coverage"] * 0.25
@@ -134,7 +105,6 @@ Return ONLY a JSON object with keys: relevance, evidence_coverage, hallucination
             3,
         )
 
-        # Determine if flagged
         flagged = False
         reasons = []
         for metric, threshold in EVAL_THRESHOLDS.items():
@@ -165,7 +135,10 @@ Return ONLY a JSON object with keys: relevance, evidence_coverage, hallucination
         try:
             citations = json.loads(citations_json) if citations_json else []
             for cit in citations:
-                parts.append(f"- Citation: [{cit.get('source', '')} - {cit.get('date', '')}] \"{cit.get('quote', '')}\"")
+                parts.append(
+                    f"- Citation: [{cit.get('source', '')} - {cit.get('date', '')}] "
+                    f"\"{cit.get('quote', '')}\""
+                )
         except json.JSONDecodeError:
             pass
 

@@ -1,11 +1,12 @@
 """
-Model Gateway – Routes LLM calls through Blaxel, Anthropic, or Gemini.
+Model Gateway – Routes LLM calls through Anthropic or Gemini.
 
 Priority:
   1. LLM_PROVIDER=gemini (+ GEMINI_API_KEY) → Google Gemini
-  2. LLM_PROVIDER=anthropic / blaxel (default) → Blaxel proxy if configured, else Anthropic
+  2. LLM_PROVIDER=anthropic → Anthropic Claude
   3. If only GEMINI_API_KEY is set → Gemini
-  4. Else demo mode (CRUD only)
+  4. Else if ANTHROPIC_API_KEY → Anthropic
+  5. Else demo mode (CRUD only)
 """
 import logging
 from typing import Dict, Any, Optional
@@ -13,40 +14,15 @@ from typing import Dict, Any, Optional
 import anthropic
 from config import (
     ANTHROPIC_API_KEY,
-    BLAXEL_API_KEY,
-    BLAXEL_WORKSPACE,
-    BLAXEL_MODEL_NAME,
     CLAUDE_MODEL,
     GEMINI_API_KEY,
     GEMINI_MODEL,
     LLM_PROVIDER,
     MAX_TOKENS,
-    USE_BLAXEL,
     USE_GEMINI,
 )
 
 logger = logging.getLogger(__name__)
-
-# ── Blaxel SDK (optional) ──────────────────────────────────
-_blaxel_available = False
-_bl_model_fn = None
-_bl_settings = None
-
-if USE_BLAXEL and not USE_GEMINI:
-    try:
-        import os
-        os.environ["BL_API_KEY"] = BLAXEL_API_KEY
-        os.environ["BL_WORKSPACE"] = BLAXEL_WORKSPACE
-        from blaxel.core import bl_model as _bl_model_fn_import
-        from blaxel.core.common import settings as _bl_settings_import
-        _bl_model_fn = _bl_model_fn_import
-        _bl_settings = _bl_settings_import
-        _blaxel_available = True
-        logger.info("Blaxel SDK loaded – routing through Blaxel model gateway")
-    except ImportError:
-        logger.warning("Blaxel SDK not installed – using direct provider")
-    except Exception as e:
-        logger.warning(f"Blaxel SDK init failed ({e}) – using direct provider")
 
 
 def _resolve_mode() -> str:
@@ -57,16 +33,11 @@ def _resolve_mode() -> str:
             return "gemini"
         return "demo"
     if provider in ("anthropic", "claude"):
-        if USE_BLAXEL and _blaxel_available:
-            return "blaxel"
         if ANTHROPIC_API_KEY:
             return "anthropic"
         return "demo"
-    # Auto: explicit gemini key without anthropic → gemini
     if USE_GEMINI and not ANTHROPIC_API_KEY:
         return "gemini"
-    if USE_BLAXEL and _blaxel_available:
-        return "blaxel"
     if ANTHROPIC_API_KEY:
         return "anthropic"
     if USE_GEMINI:
@@ -75,12 +46,10 @@ def _resolve_mode() -> str:
 
 
 class ModelGateway:
-    """Unified LLM client: Gemini | Blaxel | Anthropic."""
+    """Unified LLM client: Gemini | Anthropic."""
 
     def __init__(self):
         self.mode = _resolve_mode()
-        self._blaxel_client: Optional[anthropic.Anthropic] = None
-        self._blaxel_model_name: Optional[str] = None
         self._gemini_client = None
 
         if ANTHROPIC_API_KEY:
@@ -103,8 +72,6 @@ class ModelGateway:
                 logger.error(f"Gemini init failed ({e})")
         elif self.mode == "anthropic":
             logger.info(f"ModelGateway initialized: Direct Anthropic → {CLAUDE_MODEL}")
-        elif self.mode == "blaxel":
-            logger.info(f"ModelGateway initialized: Blaxel → {BLAXEL_MODEL_NAME}")
         else:
             logger.warning(
                 "No API keys configured — demo mode. "
@@ -115,26 +82,9 @@ class ModelGateway:
     def active_model(self) -> str:
         if self.mode == "gemini":
             return GEMINI_MODEL
-        if self.mode == "blaxel":
-            return self._blaxel_model_name or BLAXEL_MODEL_NAME
         if self.mode == "anthropic":
             return CLAUDE_MODEL
         return "none"
-
-    async def _ensure_blaxel_client(self) -> None:
-        """Lazily initialize the Blaxel-proxied Anthropic client."""
-        if self._blaxel_client is not None:
-            return
-        bl_model = _bl_model_fn(BLAXEL_MODEL_NAME)
-        url, type_, model = await bl_model.get_parameters()
-        auth_headers = _bl_settings.auth.get_headers()
-        self._blaxel_client = anthropic.Anthropic(
-            base_url=url,
-            api_key="blaxel-proxy",
-            default_headers=auth_headers,
-        )
-        self._blaxel_model_name = model
-        logger.info(f"[BLAXEL] Proxy client ready → {url} (model: {model})")
 
     async def chat(
         self,
@@ -150,8 +100,6 @@ class ModelGateway:
             )
         if self.mode == "gemini":
             return self._chat_gemini(prompt, max_tokens, system)
-        if self.mode == "blaxel":
-            return await self._chat_blaxel(prompt, max_tokens, system)
         return self._chat_anthropic(prompt, max_tokens, system)
 
     def _chat_gemini(
@@ -175,7 +123,6 @@ class ModelGateway:
         )
         result = (response.text or "").strip()
         if not result:
-            # Fallback: stitch text parts if .text is empty
             parts = []
             try:
                 for cand in response.candidates or []:
@@ -200,38 +147,6 @@ class ModelGateway:
         except Exception:
             pass
         return result
-
-    async def _chat_blaxel(
-        self, prompt: str, max_tokens: int, system: Optional[str]
-    ) -> str:
-        """Call LLM through Blaxel model gateway proxy."""
-        prompt_preview = prompt[:80].replace("\n", " ")
-        logger.info(
-            f"[BLAXEL] Sending request to model '{BLAXEL_MODEL_NAME}' "
-            f"via Blaxel gateway… (prompt: {prompt_preview}…)"
-        )
-        try:
-            await self._ensure_blaxel_client()
-
-            messages = [{"role": "user", "content": prompt}]
-            kwargs: Dict[str, Any] = {
-                "model": self._blaxel_model_name or BLAXEL_MODEL_NAME,
-                "max_tokens": max_tokens,
-                "messages": messages,
-            }
-            if system:
-                kwargs["system"] = system
-
-            response = self._blaxel_client.messages.create(**kwargs)
-            result = response.content[0].text.strip()
-            logger.info(f"[BLAXEL] ✓ Response received via Blaxel ({len(result)} chars)")
-            return result
-
-        except Exception as e:
-            logger.warning(f"[BLAXEL] ✗ Call failed ({e}), falling back to direct Anthropic")
-            if self._anthropic_client:
-                return self._chat_anthropic(prompt, max_tokens, system)
-            raise
 
     def _chat_anthropic(
         self, prompt: str, max_tokens: int, system: Optional[str]
@@ -286,19 +201,11 @@ class ModelGateway:
             raise RuntimeError(
                 "AI features require ANTHROPIC_API_KEY or GEMINI_API_KEY in .env"
             )
-        client = self._anthropic_client
-        if client is None and self.mode == "blaxel":
-            await self._ensure_blaxel_client()
-            client = self._blaxel_client
-        if client is None:
+        if self._anthropic_client is None:
             raise RuntimeError("No Anthropic client available for tool use")
 
-        model = CLAUDE_MODEL
-        if self.mode == "blaxel" and self._blaxel_model_name:
-            model = self._blaxel_model_name
-
         kwargs: Dict[str, Any] = {
-            "model": model,
+            "model": CLAUDE_MODEL,
             "max_tokens": max_tokens,
             "messages": messages,
             "tools": tools,
@@ -306,14 +213,17 @@ class ModelGateway:
         if system:
             kwargs["system"] = system
 
-        logger.info(f"[TOOLS] chat_with_tools model={model} tools={[t.get('name') for t in tools]}")
-        response = client.messages.create(**kwargs)
+        logger.info(
+            f"[TOOLS] chat_with_tools model={CLAUDE_MODEL} "
+            f"tools={[t.get('name') for t in tools]}"
+        )
+        response = self._anthropic_client.messages.create(**kwargs)
         try:
             from integrations.tracing import observe_span
             with observe_span(
                 "anthropic.chat_with_tools",
                 input={"message_count": len(messages), "tools": [t.get("name") for t in tools]},
-                metadata={"model": model, "stop_reason": getattr(response, "stop_reason", None)},
+                metadata={"model": CLAUDE_MODEL, "stop_reason": getattr(response, "stop_reason", None)},
                 as_type="generation",
             ) as span:
                 update = getattr(span, "update", None)
@@ -329,7 +239,6 @@ class ModelGateway:
         return self.mode
 
 
-# Singleton gateway instance
 _gateway: Optional[ModelGateway] = None
 
 
